@@ -3,6 +3,7 @@ import AVFoundation
 import AVKit
 import Photos
 import WebKit
+import ImageIO
 
 // MARK: - shared state
 
@@ -1230,6 +1231,62 @@ func saveVideo(_ urlString: String) {
     }
 }
 
+
+// Photos only registers a paired Live Photo when the still image's Apple
+// MakerNote content identifier (key 17) matches the MOV's
+// com.apple.quicktime.content.identifier. Weibo's still usually lacks it,
+// so pairing was rejected and image+video landed separately. Read the
+// MOV's identifier and rewrite the still with the same one.
+func liveContentIdentifier(of videoFile: URL) async -> String? {
+    let asset = AVURLAsset(url: videoFile)
+    var items: [AVMetadataItem] = []
+    if let metadata = try? await asset.load(.metadata) { items += metadata }
+    for format in await asset.availableMetadataFormats {
+        if let metadata = try? await asset.loadMetadata(for: format) {
+            items += metadata
+        }
+    }
+    for item in items {
+        let id = item.identifier?.rawValue ?? ""
+        if id.contains("content.identifier"), let value = item.stringValue,
+           !value.isEmpty {
+            return value
+        }
+    }
+    return nil
+}
+
+func imageFileWithLiveIdentifier(_ imageFile: URL, identifier: String) -> URL? {
+    guard let source = CGImageSourceCreateWithURL(imageFile as CFURL, nil),
+          let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        return nil
+    }
+    var properties = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
+        as? [CFString: Any]) ?? [:]
+    var makerApple = (properties[kCGImagePropertyMakerAppleDictionary]
+        as? [String: Any]) ?? [:]
+    makerApple["17"] = identifier
+    properties[kCGImagePropertyMakerAppleDictionary] = makerApple
+
+    let dest = FileManager.default.temporaryDirectory
+        .appendingPathComponent(UUID().uuidString + ".jpg")
+    guard let destination = CGImageDestinationCreateWithURL(
+        dest as CFURL, "public.jpeg" as CFString, 1, nil) else {
+        return nil
+    }
+    CGImageDestinationAddImage(destination, image, properties as CFDictionary)
+    guard CGImageDestinationFinalize(destination) else { return nil }
+    return dest
+}
+
+func pairedLiveImageFile(imageFile: URL, videoFile: URL) async -> URL {
+    guard let identifier = await liveContentIdentifier(of: videoFile),
+          let rewritten = imageFileWithLiveIdentifier(imageFile,
+                                                      identifier: identifier)
+    else { return imageFile }
+    return rewritten
+}
+
 func saveLivePhoto(_ pic: WBPic) {
     guard !pic.liveVideos.isEmpty else { saveImage(pic.url); return }
     toast("保存 Live 图中…")
@@ -1255,9 +1312,11 @@ func saveLivePhoto(_ pic: WBPic) {
             await MainActor.run { toast("没有相册添加权限，去设置里打开") }
             return
         }
+        let pairedImage = await pairedLiveImageFile(imageFile: imageFile,
+                                                    videoFile: videoFile)
         let paired = await performPhotoChangesAsync {
             let req = PHAssetCreationRequest.forAsset()
-            req.addResource(with: .photo, fileURL: imageFile, options: nil)
+            req.addResource(with: .photo, fileURL: pairedImage, options: nil)
             req.addResource(with: .pairedVideo, fileURL: videoFile, options: nil)
         }
         if paired {
@@ -1361,9 +1420,11 @@ func savePicAsync(_ pic: WBPic) async -> Bool {
             if downloadedVideo != nil { break }
         }
         if let videoFile = downloadedVideo {
+            let pairedImage = await pairedLiveImageFile(imageFile: imageFile,
+                                                        videoFile: videoFile)
             let paired = await performPhotoChangesAsync {
                 let request = PHAssetCreationRequest.forAsset()
-                request.addResource(with: .photo, fileURL: imageFile, options: nil)
+                request.addResource(with: .photo, fileURL: pairedImage, options: nil)
                 request.addResource(with: .pairedVideo, fileURL: videoFile, options: nil)
             }
             if paired { return true }
@@ -1889,7 +1950,7 @@ struct ProfileView: View {
                 Section("关于") {
                     Text("See iOS 版：按安卓 See 2.3.0.1 的功能重写。登录走微博官方网页，账号数据只存在本机。")
                         .font(.footnote).foregroundColor(.secondary)
-                    Text("版本 1.0.8（9）")
+                    Text("版本 1.0.9（10）")
                         .font(.footnote).foregroundColor(.secondary)
                 }
             }

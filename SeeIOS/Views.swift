@@ -480,6 +480,19 @@ struct UserProfileView: View {
         _user = State(initialValue: user)
     }
 
+    private var loadedPics: [WBPic] {
+        var seen = Set<String>()
+        var pics: [WBPic] = []
+        for status in statuses {
+            for pic in status.pics + (status.retweeted?.value.pics ?? []) {
+                if seen.insert(pic.url).inserted {
+                    pics.append(pic)
+                }
+            }
+        }
+        return pics
+    }
+
     var body: some View {
         let visible = settings.filtered(statuses)
         return List {
@@ -559,6 +572,15 @@ struct UserProfileView: View {
                         .buttonStyle(.borderedProminent)
                         .disabled(followingBusy)
                 }
+            }
+            if !loadedPics.isEmpty {
+                Button {
+                    saveImages(loadedPics)
+                } label: {
+                    Label("下载已加载动态的全部图片（\(loadedPics.count)张）",
+                          systemImage: "square.and.arrow.down")
+                }
+                .buttonStyle(.bordered)
             }
         }
         .padding(.vertical, 8)
@@ -721,6 +743,9 @@ struct PicGrid: View {
             if pic.liveVideo != nil {
                 Button("保存 Live 图") { saveLivePhoto(pic) }
             }
+            if pics.count > 1 {
+                Button("保存本条全部图片（\(pics.count)张）") { saveImages(pics) }
+            }
         }
     }
 }
@@ -763,6 +788,9 @@ struct ImageViewer: View {
                         if pics[index].liveVideo != nil {
                             Button("保存 Live 图") { saveLivePhoto(pics[index]) }
                             Button("保存 Live 视频") { saveVideo(pics[index].liveVideo!) }
+                        }
+                        if pics.count > 1 {
+                            Button("保存本条全部图片（\(pics.count)张）") { saveImages(pics) }
                         }
                     } label: {
                         Image(systemName: "square.and.arrow.down")
@@ -904,6 +932,107 @@ func saveLivePhoto(_ pic: WBPic) {
                 }
             }
         }
+    }
+}
+
+func saveImages(_ pics: [WBPic]) {
+    Task { await saveImagesAsync(pics) }
+}
+
+func saveImagesAsync(_ pics: [WBPic]) async {
+    var seen = Set<String>()
+    let unique = pics.filter { seen.insert($0.url).inserted }
+    guard !unique.isEmpty else {
+        toast("没有可保存的图片")
+        return
+    }
+    guard await requestAddOnlyAsync() else {
+        toast("没有相册添加权限，去设置里打开")
+        return
+    }
+
+    toast("开始保存 \(unique.count) 张图片…")
+    var success = 0
+    var failed = 0
+    for (index, pic) in unique.enumerated() {
+        if await savePicAsync(pic) {
+            success += 1
+        } else {
+            failed += 1
+        }
+        if (index + 1) % 10 == 0 && index + 1 < unique.count {
+            toast("正在保存：已成功 \(success)/\(unique.count) 张")
+        }
+    }
+    if failed == 0 {
+        toast("已保存全部 \(success) 张到相册")
+    } else {
+        toast("保存完成：成功 \(success) 张，失败 \(failed) 张")
+    }
+}
+
+func requestAddOnlyAsync() async -> Bool {
+    await withCheckedContinuation { continuation in
+        requestAddOnly { ok in
+            continuation.resume(returning: ok)
+        }
+    }
+}
+
+func downloadToTempAsync(_ urlString: String, ext: String) async -> URL? {
+    await withCheckedContinuation { continuation in
+        downloadToTemp(urlString, ext: ext) { file in
+            continuation.resume(returning: file)
+        }
+    }
+}
+
+func performPhotoChangesAsync(_ changes: @escaping () -> Void) async -> Bool {
+    await withCheckedContinuation { continuation in
+        PHPhotoLibrary.shared().performChanges(changes) { done, _ in
+            continuation.resume(returning: done)
+        }
+    }
+}
+
+func mediaFileExtension(for urlString: String, defaultExt: String) -> String {
+    let ext = URL(string: urlString)?.pathExtension.lowercased() ?? ""
+    let allowed = ["jpg", "jpeg", "png", "gif", "heic", "webp", "mov", "mp4"]
+    return allowed.contains(ext) ? ext : defaultExt
+}
+
+func savePicAsync(_ pic: WBPic) async -> Bool {
+    let imageExt = mediaFileExtension(for: pic.url, defaultExt: "jpg")
+    guard let imageFile = await downloadToTempAsync(pic.url, ext: imageExt) else {
+        return false
+    }
+
+    if let liveVideo = pic.liveVideo {
+        let videoExt = mediaFileExtension(for: liveVideo, defaultExt: "mov")
+        if let videoFile = await downloadToTempAsync(liveVideo, ext: videoExt) {
+            let paired = await performPhotoChangesAsync {
+                let request = PHAssetCreationRequest.forAsset()
+                request.addResource(with: .photo, fileURL: imageFile, options: nil)
+                request.addResource(with: .pairedVideo, fileURL: videoFile, options: nil)
+            }
+            if paired { return true }
+
+            // If this pair cannot be registered as a Live Photo, keep both
+            // originals instead of silently dropping the moving part.
+            let imageSaved = await performPhotoChangesAsync {
+                let request = PHAssetCreationRequest.forAsset()
+                request.addResource(with: .photo, fileURL: imageFile, options: nil)
+            }
+            let videoSaved = await performPhotoChangesAsync {
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: videoFile)
+            }
+            return imageSaved && videoSaved
+        }
+    }
+
+    return await performPhotoChangesAsync {
+        let request = PHAssetCreationRequest.forAsset()
+        request.addResource(with: .photo, fileURL: imageFile, options: nil)
     }
 }
 

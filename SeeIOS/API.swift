@@ -113,8 +113,8 @@ final class WeiboAPI: ObservableObject {
 
     // MARK: - transport
 
-    private func request(_ path: String, method: String = "GET",
-                         form: [String: String]? = nil) async throws -> [String: Any] {
+    private func requestAny(_ path: String, method: String = "GET",
+                            form: [String: String]? = nil) async throws -> Any {
         guard let url = URL(string: path.hasPrefix("http") ? path : base + path) else {
             throw WBError.api("地址无效")
         }
@@ -132,17 +132,28 @@ final class WeiboAPI: ObservableObject {
         }
         let (data, resp) = try await URLSession.shared.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) else {
             let body = String(data: data, encoding: .utf8) ?? ""
             if body.contains("passport") || body.contains("登录") { throw WBError.notLoggedIn }
             throw WBError.http(code, body)
         }
-        if let ok = obj["ok"] as? Int, ok == 0 {
-            let msg = (obj["msg"] as? String) ?? (obj["message"] as? String) ?? "接口返回失败"
+        if let dict = obj as? [String: Any],
+           let ok = dict["ok"] as? Int, ok <= 0 {
+            if ok == -100 { throw WBError.notLoggedIn }
+            let msg = (dict["msg"] as? String) ?? (dict["message"] as? String) ?? "接口返回失败"
             if msg.contains("登录") || msg.contains("login") { throw WBError.notLoggedIn }
             throw WBError.api(msg)
         }
         return obj
+    }
+
+    private func request(_ path: String, method: String = "GET",
+                         form: [String: String]? = nil) async throws -> [String: Any] {
+        let obj = try await requestAny(path, method: method, form: form)
+        guard let dict = obj as? [String: Any] else {
+            throw WBError.api("接口返回格式异常")
+        }
+        return dict
     }
 
     static func enc(_ s: String) -> String {
@@ -182,22 +193,65 @@ final class WeiboAPI: ObservableObject {
 
     // MARK: - timelines & lists
 
-    func homeTimeline(maxID: String = "") async throws -> (statuses: [WBStatus], maxID: String) {
+    func homeTimeline(maxID: String = "", knownIDs: Set<String> = []) async throws -> (statuses: [WBStatus], maxID: String) {
+        let cursor = maxID.trimmingCharacters(in: .whitespacesAndNewlines)
+        var paths: [String]
+        if cursor.isEmpty {
+            // The first page must not send an empty max_id: Weibo can answer
+            // that with a tiny/degenerate page and an unusable cursor.
+            paths = ["/feed/friends"]
+        } else {
+            // Depending on the account/session, the returned cursor has to be
+            // sent back as max_id or as next_cursor. Try both, and if the
+            // first spelling merely repeats the page we already have, fall
+            // through to the second spelling instead of looking "stuck".
+            let encoded = Self.enc(cursor)
+            paths = [
+                "/feed/friends?max_id=\(encoded)",
+                "/feed/friends?next_cursor=\(encoded)",
+            ]
+        }
+
         var lastError: Error = WBError.api("时间线为空")
-        let paths = [
-            "/feed/friends?max_id=\(maxID)",
-            "/api/container/getIndex?containerid=102803&since_id=\(maxID)",
-        ]
-        for p in paths {
+        var duplicatePage: (statuses: [WBStatus], maxID: String)? = nil
+        var emptyPage: (statuses: [WBStatus], maxID: String)? = nil
+
+        for path in paths {
             do {
-                let obj = try await request(p)
+                let obj = try await requestAny(path)
                 let list = Self.extractStatuses(obj)
-                if !list.isEmpty {
-                    let next = Self.findString(obj, keys: ["max_id", "since_id"]) ?? ""
+                let next = Self.timelineCursor(obj) ?? ""
+                if list.isEmpty {
+                    if emptyPage == nil { emptyPage = (list, next) }
+                    continue
+                }
+                if knownIDs.isEmpty || list.contains(where: { !knownIDs.contains($0.id) }) {
                     return (list, next)
                 }
-            } catch { lastError = error }
+                duplicatePage = (list, next)
+            } catch {
+                lastError = error
+            }
         }
+
+        if cursor.isEmpty {
+            // Older mobile-web card feed, only as a first-page fallback. The
+            // 102803 container is the hot/recommended feed, not the user's
+            // following timeline, so it must not be used for pagination.
+            do {
+                let obj = try await requestAny("/index/friends?format=cards")
+                let list = Self.extractStatuses(obj)
+                if !list.isEmpty {
+                    return (list, Self.timelineCursor(obj) ?? "")
+                }
+                if emptyPage == nil { emptyPage = (list, Self.timelineCursor(obj) ?? "") }
+            } catch {
+                lastError = error
+            }
+        }
+
+        if let duplicatePage = duplicatePage { return duplicatePage }
+        if let emptyPage = emptyPage { return emptyPage }
         throw lastError
     }
 
@@ -319,7 +373,9 @@ final class WeiboAPI: ObservableObject {
 
     static func parseStatus(_ d: [String: Any]) -> WBStatus? {
         guard let userDict = d["user"] as? [String: Any],
-              d["text"] != nil || d["raw_text"] != nil else { return nil }
+              d["text"] != nil || d["raw_text"] != nil || d["pics"] != nil ||
+              d["pic_infos"] != nil || d["page_info"] != nil ||
+              d["retweeted_status"] != nil else { return nil }
         var pics: [WBPic] = []
         if let arr = d["pics"] as? [[String: Any]] {
             for p in arr {
@@ -345,7 +401,7 @@ final class WeiboAPI: ObservableObject {
            let media = page["media_info"] as? [String: Any] {
             video = (media["stream_url_hd"] as? String) ?? (media["stream_url"] as? String)
         }
-        var s = WBStatus(id: "\(d["id"] ?? UUID().uuidString)",
+        var s = WBStatus(id: "\(d["id"] ?? d["mid"] ?? UUID().uuidString)",
                          mid: "\(d["mid"] ?? d["id"] ?? "")",
                          text: stripHTML((d["text"] as? String) ?? (d["raw_text"] as? String) ?? ""),
                          createdAt: d["created_at"] as? String ?? "",
@@ -364,15 +420,106 @@ final class WeiboAPI: ObservableObject {
 
     static func extractStatuses(_ obj: Any) -> [WBStatus] {
         var out: [WBStatus] = []
-        walk(obj) { dict in
-            if let mblog = dict["mblog"] as? [String: Any], let s = parseStatus(mblog) {
-                if !out.contains(where: { $0.id == s.id }) { out.append(s) }
-            } else if dict["user"] is [String: Any], dict["mid"] != nil,
-                      dict["reposts_count"] != nil, let s = parseStatus(dict) {
-                if !out.contains(where: { $0.id == s.id }) { out.append(s) }
+        var seen = Set<String>()
+
+        func add(_ status: WBStatus?) {
+            guard let status = status, seen.insert(status.id).inserted else { return }
+            out.append(status)
+        }
+
+        func collectCards(_ value: Any?) {
+            if let array = value as? [Any] {
+                for item in array { collectCards(item) }
+                return
+            }
+            guard let dict = value as? [String: Any] else { return }
+            if let mblog = dict["mblog"] as? [String: Any] {
+                add(parseStatus(mblog))
+            } else if dict["user"] is [String: Any],
+                      dict["mid"] != nil || dict["id"] != nil,
+                      dict["reposts_count"] != nil || dict["comments_count"] != nil {
+                add(parseStatus(dict))
+            }
+            // Card feeds nest the actual posts under card_group/cards. Keep
+            // the server order instead of walking a Swift dictionary, whose
+            // iteration order is not the JSON order.
+            collectCards(dict["card_group"])
+            collectCards(dict["cards"])
+        }
+
+        if let root = obj as? [String: Any] {
+            let data = root["data"] as? [String: Any]
+            for array in [data?["statuses"] as? [Any], root["statuses"] as? [Any]] {
+                guard let array = array else { continue }
+                for item in array {
+                    guard let dict = item as? [String: Any] else { continue }
+                    add(parseStatus((dict["mblog"] as? [String: Any]) ?? dict))
+                }
+            }
+            if out.isEmpty {
+                collectCards(data?["cards"])
+                collectCards(root["cards"])
+                collectCards(data?["card_group"])
+                collectCards(root["card_group"])
             }
         }
+
+        if out.isEmpty {
+            // Legacy card feeds can return a top-level array whose first
+            // element is the envelope containing card_group/cards.
+            collectCards(obj)
+        }
+
+        if out.isEmpty {
+            // Last-resort recursive scan for unfamiliar envelopes. Do not
+            // descend into retweeted_status: the original post is already
+            // rendered inside its repost and must not become a separate row.
+            func visit(_ value: Any) {
+                if let dict = value as? [String: Any] {
+                    if let mblog = dict["mblog"] as? [String: Any] {
+                        add(parseStatus(mblog))
+                    } else if dict["user"] is [String: Any], dict["mid"] != nil,
+                              dict["reposts_count"] != nil {
+                        add(parseStatus(dict))
+                    }
+                    for (key, child) in dict where key != "retweeted_status" {
+                        visit(child)
+                    }
+                } else if let array = value as? [Any] {
+                    for child in array { visit(child) }
+                }
+            }
+            visit(obj)
+        }
         return out
+    }
+
+    static func timelineCursor(_ obj: Any) -> String? {
+        let root = (obj as? [String: Any])
+            ?? ((obj as? [Any])?.first as? [String: Any])
+            ?? [:]
+        let data = root["data"] as? [String: Any]
+        let candidates: [[String: Any]?] = [
+            data,
+            root,
+            data?["cardlistInfo"] as? [String: Any],
+            root["cardlistInfo"] as? [String: Any],
+        ]
+        // Only read the cursor from the envelope. Searching every nested
+        // dictionary can pick up an unrelated max_id from a status, comment
+        // or media object and pagination then repeats the same page.
+        for candidate in candidates {
+            guard let candidate = candidate else { continue }
+            for key in ["next_cursor", "since_id", "max_id", "nextCursor"] {
+                guard let raw = candidate[key] else { continue }
+                let value = "\(raw)".trimmingCharacters(in: .whitespacesAndNewlines)
+                if !value.isEmpty && value != "0" && value != "-1" &&
+                   value != "null" && value != "<null>" {
+                    return value
+                }
+            }
+        }
+        return nil
     }
 
     static func walk(_ obj: Any, _ visit: ([String: Any]) -> Void) {

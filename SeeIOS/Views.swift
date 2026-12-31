@@ -222,6 +222,7 @@ struct HomeView: View {
     @State private var error: String? = nil
     @State private var loading = false
     @State private var composing = false
+    @State private var lastAutoCursor = ""
 
     var body: some View {
         NavigationView {
@@ -233,15 +234,30 @@ struct HomeView: View {
                         Button("重新登录") { api.logout() }
                     }
                 } else {
+                    let visible = settings.filtered(statuses)
                     List {
-                        ForEach(settings.filtered(statuses)) { s in
+                        ForEach(Array(visible.enumerated()), id: \.element.id) { index, s in
                             NavigationLink(destination: DetailView(status: s)) {
                                 StatusRow(status: s)
                             }
+                            .onAppear {
+                                if index >= visible.count - 3 {
+                                    autoLoadMore()
+                                }
+                            }
                         }
                         if !statuses.isEmpty {
-                            Button(loading ? "加载中…" : "加载更多") { Task { await load(reset: false) } }
-                                .frame(maxWidth: .infinity)
+                            VStack(spacing: 6) {
+                                Button(loading ? "加载中…" : "加载更多") {
+                                    Task { await load(reset: false) }
+                                }
+                                .disabled(loading)
+                                Text("已加载 \(statuses.count) 条")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
                         }
                     }
                     .listStyle(.plain)
@@ -257,19 +273,60 @@ struct HomeView: View {
         }.navigationViewStyle(.stack)
     }
 
+    func autoLoadMore() {
+        guard !loading, !maxID.isEmpty, lastAutoCursor != maxID else { return }
+        lastAutoCursor = maxID
+        Task { await load(reset: false) }
+    }
+
     func load(reset: Bool) async {
+        guard !loading else { return }
         loading = true
+        defer { loading = false }
+        if reset { lastAutoCursor = "" }
+
+        // Weibo often returns only about ten posts per page, and some pages
+        // contain mostly duplicates/ads. Keep paging until this action has
+        // actually added a useful number of new posts, instead of making
+        // one tap look like it did nothing.
+        let targetNew = reset ? 20 : 10
+        let maxPages = reset ? 4 : 3
+        var cursor = reset ? "" : maxID
+        var collected = reset ? [] : statuses
+        var added = 0
+        var pages = 0
+        var lastCursor = cursor
+
         do {
-            let r = try await api.homeTimeline(maxID: reset ? "" : maxID)
-            if reset { statuses = r.statuses } else {
-                statuses += r.statuses.filter { n in !statuses.contains { $0.id == n.id } }
+            while pages < maxPages {
+                let result = try await api.homeTimeline(
+                    maxID: cursor,
+                    knownIDs: Set(collected.map { $0.id })
+                )
+                pages += 1
+                let known = Set(collected.map { $0.id })
+                let fresh = result.statuses.filter { !known.contains($0.id) }
+                collected += fresh
+                added += fresh.count
+                statuses = collected
+                lastCursor = result.maxID
+
+                if added >= targetNew { break }
+                if result.maxID.isEmpty || result.maxID == cursor { break }
+                cursor = result.maxID
             }
-            maxID = r.maxID
+            maxID = lastCursor
             error = nil
+            if !reset {
+                toast(added > 0 ? "已加载 \(added) 条，共 \(statuses.count) 条"
+                                : "没有加载到新微博，接口返回的是重复内容")
+            }
         } catch {
             self.error = error.localizedDescription
+            if !statuses.isEmpty {
+                toast("加载失败：\(error.localizedDescription)")
+            }
         }
-        loading = false
     }
 }
 
@@ -277,6 +334,7 @@ struct HomeView: View {
 
 struct StatusRow: View {
     let status: WBStatus
+    var isDetail: Bool = false
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
@@ -291,12 +349,15 @@ struct StatusRow: View {
                 }
             }
             if !status.text.isEmpty {
-                Text(status.text).font(.body).fixedSize(horizontal: false, vertical: true)
+                Text(status.text).font(.body)
+                    .lineLimit(isDetail ? nil : 12)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let rt = status.retweeted {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("@\(rt.value.user.name)：\(rt.value.text)")
                         .font(.subheadline).foregroundColor(.secondary)
+                        .lineLimit(isDetail ? nil : 8)
                     PicGrid(pics: rt.value.pics)
                 }
                 .padding(8).background(Color.secondary.opacity(0.08)).cornerRadius(8)
@@ -324,7 +385,9 @@ struct PicGrid: View {
     var body: some View {
         Group {
             if pics.count == 1 {
-                picCell(pics[0], index: 0, height: nil)
+                // Cap single-image height in the timeline; an unconstrained
+                // portrait image can make one post fill several screens.
+                picCell(pics[0], index: 0, height: 300)
             } else if !pics.isEmpty {
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 4) {
                     ForEach(Array(pics.prefix(9).enumerated()), id: \.offset) { i, pic in
@@ -563,7 +626,7 @@ struct DetailView: View {
 
     var body: some View {
         List {
-            StatusRow(status: status)
+            StatusRow(status: status, isDetail: true)
             if let v = status.videoURL, let url = URL(string: v) {
                 VideoPlayer(player: AVPlayer(url: url)).frame(height: 220)
             }

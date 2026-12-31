@@ -1023,11 +1023,33 @@ func playableVideoFile(_ file: URL) async -> Bool {
 
 func cachedLiveVideoFile(for urlString: String) async -> (file: URL?, status: Int) {
     let decoded = urlString.removingPercentEncoding ?? urlString
-    let rawName = URL(string: decoded)?.lastPathComponent ?? ""
-    let safeName = rawName.isEmpty ? UUID().uuidString + ".mov" : rawName
+    var rawName = URL(string: decoded)?.lastPathComponent ?? ""
+    // Wrapper URLs (.../media/play?livephoto=.../<pid>.mov) decode to a
+    // last path component of literally "play" with no extension, and
+    // AVURLAsset refuses to open an extensionless file ("无法打开").
+    // Recover the real .mov/.mp4 name from inside the decoded string.
+    if !rawName.lowercased().hasSuffix(".mov"),
+       !rawName.lowercased().hasSuffix(".mp4") {
+        if let range = decoded.range(of: ".mov", options: .caseInsensitive) {
+            let before = decoded[..<range.lowerBound]
+            if let slash = before.lastIndex(of: "/") {
+                rawName = String(before[before.index(after: slash)...]) + ".mov"
+            }
+        } else if let range = decoded.range(of: ".mp4", options: .caseInsensitive) {
+            let before = decoded[..<range.lowerBound]
+            if let slash = before.lastIndex(of: "/") {
+                rawName = String(before[before.index(after: slash)...]) + ".mp4"
+            }
+        }
+    }
+    if !rawName.lowercased().hasSuffix(".mov"),
+       !rawName.lowercased().hasSuffix(".mp4") {
+        rawName = UUID().uuidString + ".mov"
+    }
+    let safeName = rawName
     let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
         ?? FileManager.default.temporaryDirectory
-    let dir = caches.appendingPathComponent("SeeLive3", isDirectory: true)
+    let dir = caches.appendingPathComponent("SeeLive4", isDirectory: true)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let dest = dir.appendingPathComponent(safeName)
     if let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size]) as? NSNumber,
@@ -1845,7 +1867,7 @@ struct ProfileView: View {
                 Section("关于") {
                     Text("See iOS 版：按安卓 See 2.3.0.1 的功能重写。登录走微博官方网页，账号数据只存在本机。")
                         .font(.footnote).foregroundColor(.secondary)
-                    Text("版本 1.0.6（7）")
+                    Text("版本 1.0.7（8）")
                         .font(.footnote).foregroundColor(.secondary)
                 }
             }

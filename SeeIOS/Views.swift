@@ -820,15 +820,16 @@ struct LivePhotoView: View {
     @State private var playing = false
     @State private var hasStarted = false
     @State private var finished = false
+    @State private var loading = false
+    @State private var loadFailed = false
 
     var body: some View {
         ZStack {
+            AsyncImage(url: URL(string: imageURL)) { img in
+                img.resizable().scaledToFit()
+            } placeholder: { ProgressView() }
             if let player = player {
                 VideoPlayer(player: player)
-            } else {
-                AsyncImage(url: URL(string: imageURL)) { img in
-                    img.resizable().scaledToFit()
-                } placeholder: { ProgressView() }
             }
             VStack {
                 HStack {
@@ -838,6 +839,9 @@ struct LivePhotoView: View {
                     Spacer()
                 }
                 Spacer()
+                if loading {
+                    ProgressView().tint(.white).padding(.bottom, 8)
+                }
                 Text(hintText)
                     .font(.footnote).foregroundColor(.white)
                     .padding(.horizontal, 10).padding(.vertical, 4)
@@ -871,21 +875,12 @@ struct LivePhotoView: View {
     }
 
     private var hintText: String {
+        if loadFailed { return "Live 图加载失败，点按重试" }
+        if loading { return "Live 图加载中…" }
         if playing { return "点按暂停" }
         if finished { return "点按重播" }
         if hasStarted { return "点按继续播放" }
         return "Live 图自动播放中…"
-    }
-
-    private func makePlayerIfNeeded() -> AVPlayer {
-        if let player = player { return player }
-        let item = AVPlayerItem(url: videoURL)
-        let newPlayer = AVPlayer(playerItem: item)
-        newPlayer.actionAtItemEnd = .pause
-        newPlayer.isMuted = false
-        newPlayer.volume = 1
-        player = newPlayer
-        return newPlayer
     }
 
     private func activateAudioSession() {
@@ -895,38 +890,61 @@ struct LivePhotoView: View {
         try? AVAudioSession.sharedInstance().setActive(true)
     }
 
-    private func startAutoplay() {
-        guard isActive, !playing, !finished, !hasStarted else { return }
+    private func play(_ player: AVPlayer, restart: Bool) {
         activateAudioSession()
-        let player = makePlayerIfNeeded()
         player.isMuted = false
         player.volume = 1
-        hasStarted = true
-        player.seek(to: .zero)
+        if restart { player.seek(to: .zero) }
         player.play()
         playing = true
+        hasStarted = true
+        finished = false
+    }
+
+    private func startAutoplay() {
+        guard isActive, !playing, !finished, !hasStarted, !loading else { return }
+        if let player = player {
+            play(player, restart: true)
+            return
+        }
+        loading = true
+        loadFailed = false
+        Task {
+            // Download first (through Weibo's signing wrapper) and play the
+            // local file. Streaming the bare MOV URL returns 403 and shows
+            // AVPlayer's crossed-out play icon on a black screen.
+            let file = await cachedLiveVideoFile(for: videoURL.absoluteString)
+            await MainActor.run {
+                loading = false
+                guard let file = file else {
+                    loadFailed = true
+                    return
+                }
+                let item = AVPlayerItem(url: file)
+                let newPlayer = AVPlayer(playerItem: item)
+                newPlayer.actionAtItemEnd = .pause
+                player = newPlayer
+                if isActive {
+                    play(newPlayer, restart: true)
+                }
+            }
+        }
     }
 
     private func togglePlayback() {
-        if playing {
+        if loadFailed {
+            hasStarted = false
+            finished = false
+            startAutoplay()
+        } else if loading {
+            return
+        } else if playing {
             player?.pause()
             playing = false
-        } else if finished {
-            activateAudioSession()
-            let player = makePlayerIfNeeded()
-            player.isMuted = false
-            player.volume = 1
-            finished = false
-            hasStarted = true
-            player.seek(to: .zero)
-            player.play()
-            playing = true
+        } else if finished, let player = player {
+            play(player, restart: true)
         } else if let player = player, hasStarted {
-            activateAudioSession()
-            player.isMuted = false
-            player.volume = 1
-            player.play()
-            playing = true
+            play(player, restart: false)
         } else {
             startAutoplay()
         }
@@ -941,18 +959,54 @@ struct LivePhotoView: View {
     }
 }
 
+func cachedLiveVideoFile(for urlString: String) async -> URL? {
+    let decoded = urlString.removingPercentEncoding ?? urlString
+    let rawName = URL(string: decoded)?.lastPathComponent ?? ""
+    let safeName = rawName.isEmpty ? UUID().uuidString + ".mov" : rawName
+    let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        ?? FileManager.default.temporaryDirectory
+    let dir = caches.appendingPathComponent("SeeLive", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let dest = dir.appendingPathComponent(safeName)
+    if let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size]) as? NSNumber,
+       size.intValue > 10_000 {
+        return dest
+    }
+    guard let downloaded = await downloadToTempAsync(urlString, ext: "mov") else {
+        return nil
+    }
+    try? FileManager.default.removeItem(at: dest)
+    do {
+        try FileManager.default.moveItem(at: downloaded, to: dest)
+        return dest
+    } catch {
+        return downloaded
+    }
+}
+
 func requestAddOnly(_ done: @escaping (Bool) -> Void) {
     PHPhotoLibrary.requestAuthorization(for: .addOnly) { st in
         DispatchQueue.main.async { done(st == .authorized || st == .limited) }
     }
 }
 
+func mediaRequest(_ url: URL) -> URLRequest {
+    var req = URLRequest(url: url)
+    req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+                 forHTTPHeaderField: "User-Agent")
+    req.setValue("https://m.weibo.cn/", forHTTPHeaderField: "Referer")
+    return req
+}
+
 func saveImage(_ urlString: String) {
     guard let url = URL(string: urlString) else { return }
     toast("保存中…")
-    URLSession.shared.dataTask(with: url) { data, _, _ in
-        guard let data = data, let img = UIImage(data: data) else {
-            DispatchQueue.main.async { toast("图片下载失败") }
+    URLSession.shared.dataTask(with: mediaRequest(url)) { data, response, _ in
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(status),
+              let data = data, data.count > 1_000,
+              let img = UIImage(data: data) else {
+            DispatchQueue.main.async { toast("图片下载失败（HTTP \(status)）") }
             return
         }
         requestAddOnly { ok in
@@ -968,8 +1022,25 @@ func saveImage(_ urlString: String) {
 
 func downloadToTemp(_ urlString: String, ext: String, done: @escaping (URL?) -> Void) {
     guard let url = URL(string: urlString) else { done(nil); return }
-    URLSession.shared.downloadTask(with: url) { tmp, _, _ in
-        guard let tmp = tmp else { done(nil); return }
+    URLSession.shared.downloadTask(with: mediaRequest(url)) { tmp, response, _ in
+        // Validate before treating the body as media: Weibo's CDN returns a
+        // small 403 HTML page for unsigned Live Photo MOVs, and saving that
+        // as .mov is what made paired Live Photo saving fall back to a
+        // still image.
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let contentType = ((response as? HTTPURLResponse)?
+            .value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        guard let tmp = tmp,
+              (200...299).contains(status),
+              !contentType.contains("text/html") else {
+            done(nil)
+            return
+        }
+        let size = ((try? FileManager.default.attributesOfItem(atPath: tmp.path)[.size])
+            as? NSNumber)?.intValue ?? 0
+        let minimum = (ext == "mov" || ext == "mp4") ? 10_000 : 1_000
+        guard size > minimum else { done(nil); return }
+
         let dest = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString + "." + ext)
         do {

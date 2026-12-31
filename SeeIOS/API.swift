@@ -550,18 +550,32 @@ final class WeiboAPI: ObservableObject {
     static func normalizedLiveVideoURL(_ raw: String) -> String {
         var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if value.hasPrefix("//") { value = "https:" + value }
-
-        // Weibo often wraps the original paired MOV as
-        // video.weibo.com/media/play?livephoto=<percent-encoded MOV URL>.
-        // Use the MOV itself: the wrapper/preview MP4 can be silent, while
-        // the original MOV carries the Live Photo audio and metadata.
-        if let components = URLComponents(string: value),
-           let livePhoto = components.queryItems?.first(where: { $0.name == "livephoto" })?.value,
-           livePhoto.hasPrefix("http") {
-            value = livePhoto
-        }
         if value.hasPrefix("http://") {
             value = "https://" + String(value.dropFirst("http://".count))
+        }
+
+        // IMPORTANT: do not unwrap video.weibo.com/media/play?livephoto=...
+        // The bare livephoto.us.sinaimg.cn MOV returns 403; the wrapper
+        // redirects to a signed MOV URL (Expires/ssig/KID) that plays and
+        // downloads. Keep an existing wrapper exactly as the API gave it.
+        if let components = URLComponents(string: value),
+           components.host?.contains("video.weibo.com") == true,
+           components.queryItems?.contains(where: { $0.name == "livephoto" }) == true {
+            return value
+        }
+
+        // A bare unsigned Live Photo MOV must go through the wrapper so
+        // Weibo can sign it. Already-signed URLs are left alone.
+        if let components = URLComponents(string: value),
+           components.host?.contains("livephoto") == true,
+           components.path.lowercased().hasSuffix(".mov") {
+            let queryNames = Set((components.queryItems ?? []).map { $0.name.lowercased() })
+            if !queryNames.contains("expires") && !queryNames.contains("ssig") {
+                var allowed = CharacterSet.alphanumerics
+                allowed.insert(charactersIn: "-._~")
+                let encoded = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+                return "https://video.weibo.com/media/play?livephoto=\(encoded)"
+            }
         }
         return value
     }
@@ -645,7 +659,8 @@ final class WeiboAPI: ObservableObject {
                 if let matched = liveURLs.first(where: { $0.contains(mediaID) }) {
                     result[index] = matched
                 } else if !mediaID.isEmpty {
-                    result[index] = "https://livephoto.us.sinaimg.cn/\(mediaID).mov"
+                    result[index] = normalizedLiveVideoURL(
+                        "https://livephoto.us.sinaimg.cn/\(mediaID).mov")
                 }
             }
         }

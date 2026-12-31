@@ -580,7 +580,8 @@ final class WeiboAPI: ObservableObject {
     }
 
     static func normalizedLiveVideoURL(_ raw: String) -> String {
-        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var value = raw.replacingOccurrences(of: "&amp;", with: "&")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         if value.hasPrefix("//") { value = "https:" + value }
         if value.hasPrefix("http://") {
             value = "https://" + String(value.dropFirst("http://".count))

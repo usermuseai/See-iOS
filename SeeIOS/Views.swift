@@ -1000,7 +1000,7 @@ func cachedLiveVideoFile(for urlString: String) async -> (file: URL?, status: In
     let safeName = rawName.isEmpty ? UUID().uuidString + ".mov" : rawName
     let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
         ?? FileManager.default.temporaryDirectory
-    let dir = caches.appendingPathComponent("SeeLive", isDirectory: true)
+    let dir = caches.appendingPathComponent("SeeLive3", isDirectory: true)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let dest = dir.appendingPathComponent(safeName)
     if let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size]) as? NSNumber,
@@ -1802,7 +1802,7 @@ struct ProfileView: View {
                 Section("关于") {
                     Text("See iOS 版：按安卓 See 2.3.0.1 的功能重写。登录走微博官方网页，账号数据只存在本机。")
                         .font(.footnote).foregroundColor(.secondary)
-                    Text("版本 1.0.2（3）")
+                    Text("版本 1.0.3（4）")
                         .font(.footnote).foregroundColor(.secondary)
                 }
             }

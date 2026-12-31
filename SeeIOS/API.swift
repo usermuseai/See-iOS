@@ -16,7 +16,11 @@ struct WBUser: Identifiable, Hashable {
 struct WBPic: Identifiable, Hashable {
     var id: String { url }
     var url: String
-    var liveVideo: String? = nil
+    // All Live Photo video candidates, best first (signed-wrapper MOV,
+    // then other MOVs, then MP4 previews). Playback/saving try each in
+    // turn instead of failing on the first dead link.
+    var liveVideos: [String] = []
+    var liveVideo: String? { liveVideos.first }
 }
 
 struct WBStatus: Identifiable, Hashable {
@@ -580,7 +584,7 @@ final class WeiboAPI: ObservableObject {
         return value
     }
 
-    static func liveVideoURL(in dict: [String: Any]) -> String? {
+    static func liveVideoURLs(in dict: [String: Any]) -> [String] {
         var candidates: [(score: Int, order: Int, url: String)] = []
         var order = 0
 
@@ -628,10 +632,15 @@ final class WeiboAPI: ObservableObject {
             }
         }
 
+        var seen = Set<String>()
         return candidates.sorted {
             if $0.score != $1.score { return $0.score > $1.score }
             return $0.order < $1.order
-        }.first?.url
+        }.map { $0.url }.filter { seen.insert($0).inserted }
+    }
+
+    static func liveVideoURL(in dict: [String: Any]) -> String? {
+        liveVideoURLs(in: dict).first
     }
 
     static func statusLivePhotoURLs(_ dict: [String: Any], picCount: Int) -> [Int: String] {
@@ -690,7 +699,7 @@ final class WeiboAPI: ObservableObject {
                     ?? ((p["large"] as? [String: Any])?["url"] as? String)
                     ?? (p["url"] as? String)
                 guard let url = u else { continue }
-                arrayPics.append(WBPic(url: url, liveVideo: liveVideoURL(in: p)))
+                arrayPics.append(WBPic(url: url, liveVideos: liveVideoURLs(in: p)))
             }
         }
 
@@ -704,23 +713,32 @@ final class WeiboAPI: ObservableObject {
                     ?? ((info["large"] as? [String: Any])?["url"] as? String)
                     ?? (info["url"] as? String)
                 guard let url = u else { continue }
-                infoPics.append(WBPic(url: url, liveVideo: liveVideoURL(in: info)))
+                infoPics.append(WBPic(url: url, liveVideos: liveVideoURLs(in: info)))
             }
         }
 
         // pic_infos is where a Live Photo's original paired MOV (with
         // audio) lives; pics[] may only carry a silent MP4 preview.
         var pics = infoPics.count >= arrayPics.count && !infoPics.isEmpty ? infoPics : arrayPics
-        if pics.count == arrayPics.count {
-            for index in pics.indices where index < infoPics.count {
-                if let live = infoPics[index].liveVideo {
-                    pics[index].liveVideo = live
+        // Merge candidates from both representations; pic_infos MOVs stay
+        // ahead of pics[] previews, and every candidate remains available
+        // as a fallback if the first link is dead.
+        for index in pics.indices {
+            var merged: [String] = []
+            var seen = Set<String>()
+            let sources = [index < infoPics.count ? infoPics[index].liveVideos : [],
+                           index < arrayPics.count ? arrayPics[index].liveVideos : []]
+            for source in sources {
+                for candidate in source where seen.insert(candidate).inserted {
+                    merged.append(candidate)
                 }
             }
+            pics[index].liveVideos = merged
         }
         for (index, liveURL) in statusLivePhotoURLs(d, picCount: pics.count)
         where pics.indices.contains(index) {
-            pics[index].liveVideo = liveURL
+            pics[index].liveVideos.removeAll { $0 == liveURL }
+            pics[index].liveVideos.insert(liveURL, at: 0)
         }
         if pics.isEmpty, let b = d["bmiddle_pic"] as? String { pics = [WBPic(url: b)] }
         var video: String? = nil

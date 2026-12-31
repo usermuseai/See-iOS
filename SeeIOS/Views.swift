@@ -774,8 +774,9 @@ struct ImageViewer: View {
             TabView(selection: $index) {
                 ForEach(Array(pics.enumerated()), id: \.offset) { i, pic in
                     Group {
-                        if let v = pic.liveVideo, let url = URL(string: v) {
-                            LivePhotoView(videoURL: url, imageURL: pic.url, isActive: index == i)
+                        if !pic.liveVideos.isEmpty {
+                            LivePhotoView(videoURLs: pic.liveVideos.compactMap { URL(string: $0) },
+                                          imageURL: pic.url, isActive: index == i)
                         } else {
                             AsyncImage(url: URL(string: pic.url)) { img in
                                 img.resizable().scaledToFit()
@@ -813,7 +814,7 @@ struct ImageViewer: View {
 }
 
 struct LivePhotoView: View {
-    let videoURL: URL
+    let videoURLs: [URL]
     let imageURL: String
     let isActive: Bool
     @State private var player: AVPlayer? = nil
@@ -875,7 +876,7 @@ struct LivePhotoView: View {
     }
 
     private var hintText: String {
-        if loadFailed { return "Live 图加载失败，点按重试" }
+        if loadFailed { return "Live 图加载失败（已试 \(videoURLs.count) 条链接），点按重试" }
         if loading { return "Live 图加载中…" }
         if playing { return "点按暂停" }
         if finished { return "点按重播" }
@@ -913,7 +914,11 @@ struct LivePhotoView: View {
             // Download first (through Weibo's signing wrapper) and play the
             // local file. Streaming the bare MOV URL returns 403 and shows
             // AVPlayer's crossed-out play icon on a black screen.
-            let file = await cachedLiveVideoFile(for: videoURL.absoluteString)
+            var file: URL? = nil
+            for candidate in videoURLs {
+                file = await cachedLiveVideoFile(for: candidate.absoluteString)
+                if file != nil { break }
+            }
             await MainActor.run {
                 loading = false
                 guard let file = file else {
@@ -972,7 +977,8 @@ func cachedLiveVideoFile(for urlString: String) async -> URL? {
        size.intValue > 10_000 {
         return dest
     }
-    guard let downloaded = await downloadToTempAsync(urlString, ext: "mov") else {
+    let ext = safeName.lowercased().hasSuffix(".mp4") ? "mp4" : "mov"
+    guard let downloaded = await downloadToTempAsync(urlString, ext: ext) else {
         return nil
     }
     try? FileManager.default.removeItem(at: dest)
@@ -1070,33 +1076,52 @@ func saveVideo(_ urlString: String) {
 }
 
 func saveLivePhoto(_ pic: WBPic) {
-    guard let video = pic.liveVideo else { saveImage(pic.url); return }
+    guard !pic.liveVideos.isEmpty else { saveImage(pic.url); return }
     toast("保存 Live 图中…")
-    let ext = mediaFileExtension(for: video, defaultExt: "mov")
-    let imageExt = mediaFileExtension(for: pic.url, defaultExt: "jpg")
-    downloadToTemp(pic.url, ext: imageExt) { imgFile in
-        downloadToTemp(video, ext: ext) { vidFile in
-            guard let imgFile = imgFile, let vidFile = vidFile else {
-                DispatchQueue.main.async { toast("Live 图下载失败") }
-                return
+    Task {
+        let imageExt = mediaFileExtension(for: pic.url, defaultExt: "jpg")
+        guard let imageFile = await downloadToTempAsync(pic.url, ext: imageExt) else {
+            await MainActor.run { toast("Live 图图片下载失败") }
+            return
+        }
+        var videoFile: URL? = nil
+        for candidate in pic.liveVideos {
+            let ext = mediaFileExtension(for: candidate, defaultExt: "mov")
+            videoFile = await downloadToTempAsync(candidate, ext: ext)
+            if videoFile != nil { break }
+        }
+        guard let videoFile = videoFile else {
+            await MainActor.run {
+                toast("Live 图视频下载失败（已试 \(pic.liveVideos.count) 条链接）")
             }
-            requestAddOnly { ok in
-                guard ok else { toast("没有相册添加权限，去设置里打开"); return }
-                PHPhotoLibrary.shared().performChanges {
-                    let req = PHAssetCreationRequest.forAsset()
-                    req.addResource(with: .photo, fileURL: imgFile, options: nil)
-                    req.addResource(with: .pairedVideo, fileURL: vidFile, options: nil)
-                } completionHandler: { done, _ in
-                    DispatchQueue.main.async {
-                        if done { toast("已保存 Live 图到相册") }
-                        else {
-                            toast("Live 图配对保存失败，改为分别保存图片和视频")
-                            saveImage(pic.url)
-                            saveVideo(video)
-                        }
-                    }
-                }
-            }
+            return
+        }
+        guard await requestAddOnlyAsync() else {
+            await MainActor.run { toast("没有相册添加权限，去设置里打开") }
+            return
+        }
+        let paired = await performPhotoChangesAsync {
+            let req = PHAssetCreationRequest.forAsset()
+            req.addResource(with: .photo, fileURL: imageFile, options: nil)
+            req.addResource(with: .pairedVideo, fileURL: videoFile, options: nil)
+        }
+        if paired {
+            await MainActor.run { toast("已保存 Live 图到相册") }
+            return
+        }
+        // Pairing rejected (e.g. only an MP4 preview was available): keep
+        // both originals and say so, instead of silently saving a still.
+        let imageSaved = await performPhotoChangesAsync {
+            let req = PHAssetCreationRequest.forAsset()
+            req.addResource(with: .photo, fileURL: imageFile, options: nil)
+        }
+        let videoSaved = await performPhotoChangesAsync {
+            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: videoFile)
+        }
+        await MainActor.run {
+            toast(imageSaved && videoSaved
+                  ? "配对失败，已分别保存图片和视频"
+                  : "Live 图保存失败")
         }
     }
 }
@@ -1173,9 +1198,14 @@ func savePicAsync(_ pic: WBPic) async -> Bool {
         return false
     }
 
-    if let liveVideo = pic.liveVideo {
-        let videoExt = mediaFileExtension(for: liveVideo, defaultExt: "mov")
-        if let videoFile = await downloadToTempAsync(liveVideo, ext: videoExt) {
+    if !pic.liveVideos.isEmpty {
+        var downloadedVideo: URL? = nil
+        for candidate in pic.liveVideos {
+            let videoExt = mediaFileExtension(for: candidate, defaultExt: "mov")
+            downloadedVideo = await downloadToTempAsync(candidate, ext: videoExt)
+            if downloadedVideo != nil { break }
+        }
+        if let videoFile = downloadedVideo {
             let paired = await performPhotoChangesAsync {
                 let request = PHAssetCreationRequest.forAsset()
                 request.addResource(with: .photo, fileURL: imageFile, options: nil)
@@ -1703,6 +1733,8 @@ struct ProfileView: View {
                 }
                 Section("关于") {
                     Text("See iOS 版：按安卓 See 2.3.0.1 的功能重写。登录走微博官方网页，账号数据只存在本机。")
+                        .font(.footnote).foregroundColor(.secondary)
+                    Text("版本 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "-")（\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "-")）")
                         .font(.footnote).foregroundColor(.secondary)
                 }
             }

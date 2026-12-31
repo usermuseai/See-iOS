@@ -10,7 +10,7 @@ workflows:
         script: |
           set -euo pipefail
           xcodebuild -version
-          if ! xcodebuild -project SeeIOS.xcodeproj -target SeeIOS -sdk iphoneos \
+          if ! xcodebuild -project SeeIOS.xcodeproj -scheme SeeIOS -sdk iphoneos \
               -configuration Release -derivedDataPath DerivedData \
               CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
               build > build.log 2>&1; then

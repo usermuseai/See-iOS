@@ -1802,7 +1802,7 @@ struct ProfileView: View {
                 Section("关于") {
                     Text("See iOS 版：按安卓 See 2.3.0.1 的功能重写。登录走微博官方网页，账号数据只存在本机。")
                         .font(.footnote).foregroundColor(.secondary)
-                    Text("版本 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "-")（\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "-")）")
+                    Text("版本 1.0.2（3）")
                         .font(.footnote).foregroundColor(.secondary)
                 }
             }

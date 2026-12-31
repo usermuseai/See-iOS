@@ -764,7 +764,7 @@ struct ImageViewer: View {
                 ForEach(Array(pics.enumerated()), id: \.offset) { i, pic in
                     Group {
                         if let v = pic.liveVideo, let url = URL(string: v) {
-                            LivePhotoView(videoURL: url, imageURL: pic.url)
+                            LivePhotoView(videoURL: url, imageURL: pic.url, isActive: index == i)
                         } else {
                             AsyncImage(url: URL(string: pic.url)) { img in
                                 img.resizable().scaledToFit()
@@ -804,8 +804,12 @@ struct ImageViewer: View {
 struct LivePhotoView: View {
     let videoURL: URL
     let imageURL: String
+    let isActive: Bool
     @State private var player: AVPlayer? = nil
     @State private var playing = false
+    @State private var hasStarted = false
+    @State private var finished = false
+
     var body: some View {
         ZStack {
             if let player = player {
@@ -823,7 +827,7 @@ struct LivePhotoView: View {
                     Spacer()
                 }
                 Spacer()
-                Text(playing ? "点按暂停" : "点按播放 Live 图")
+                Text(hintText)
                     .font(.footnote).foregroundColor(.white)
                     .padding(.horizontal, 10).padding(.vertical, 4)
                     .background(Color.black.opacity(0.5)).cornerRadius(12)
@@ -831,19 +835,80 @@ struct LivePhotoView: View {
             }.padding()
         }
         .contentShape(Rectangle())
-        .onTapGesture {
-            if player == nil {
-                let p = AVPlayer(url: videoURL)
-                player = p
-                p.play()
-                playing = true
-            } else if playing {
-                player?.pause(); playing = false
+        .onTapGesture { togglePlayback() }
+        .onAppear {
+            if isActive { startAutoplay() }
+        }
+        .onChange(of: isActive) { active in
+            if active {
+                startAutoplay()
             } else {
-                player?.seek(to: .zero); player?.play(); playing = true
+                stopAndReset()
             }
         }
-        .onDisappear { player?.pause() }
+        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { note in
+            guard let item = note.object as? AVPlayerItem,
+                  item === player?.currentItem else { return }
+            playing = false
+            finished = true
+            player?.seek(to: .zero)
+        }
+        .onDisappear {
+            player?.pause()
+            playing = false
+        }
+    }
+
+    private var hintText: String {
+        if playing { return "点按暂停" }
+        if finished { return "点按重播" }
+        if hasStarted { return "点按继续播放" }
+        return "Live 图自动播放中…"
+    }
+
+    private func makePlayerIfNeeded() -> AVPlayer {
+        if let player = player { return player }
+        let item = AVPlayerItem(url: videoURL)
+        let newPlayer = AVPlayer(playerItem: item)
+        newPlayer.actionAtItemEnd = .pause
+        player = newPlayer
+        return newPlayer
+    }
+
+    private func startAutoplay() {
+        guard isActive, !playing, !finished, !hasStarted else { return }
+        let player = makePlayerIfNeeded()
+        hasStarted = true
+        player.seek(to: .zero)
+        player.play()
+        playing = true
+    }
+
+    private func togglePlayback() {
+        if playing {
+            player?.pause()
+            playing = false
+        } else if finished {
+            let player = makePlayerIfNeeded()
+            finished = false
+            hasStarted = true
+            player.seek(to: .zero)
+            player.play()
+            playing = true
+        } else if let player = player, hasStarted {
+            player.play()
+            playing = true
+        } else {
+            startAutoplay()
+        }
+    }
+
+    private func stopAndReset() {
+        player?.pause()
+        player?.seek(to: .zero)
+        playing = false
+        hasStarted = false
+        finished = false
     }
 }
 

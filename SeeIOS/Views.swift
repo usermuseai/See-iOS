@@ -1008,8 +1008,15 @@ func playableVideoFile(_ file: URL) async -> Bool {
     do {
         let playable = try await asset.load(.isPlayable)
         let duration = try await asset.load(.duration)
-        return playable && duration.seconds > 0.1
+        let tracks = try await asset.load(.tracks)
+        let size = ((try? FileManager.default.attributesOfItem(atPath: file.path)[.size])
+            as? NSNumber)?.intValue ?? 0
+        lastLiveDiag = "\(file.lastPathComponent) \(size)B playable=\(playable) dur=\(String(format: "%.2f", duration.seconds)) tracks=\(tracks.count)"
+        // isPlayable can be false for valid Live Photo MOVs; a real
+        // duration with tracks is enough to hand it to AVPlayer.
+        return duration.seconds > 0.1 && !tracks.isEmpty
     } catch {
+        lastLiveDiag = "\(file.lastPathComponent) assetError=\(error.localizedDescription)"
         return false
     }
 }
@@ -1838,7 +1845,7 @@ struct ProfileView: View {
                 Section("关于") {
                     Text("See iOS 版：按安卓 See 2.3.0.1 的功能重写。登录走微博官方网页，账号数据只存在本机。")
                         .font(.footnote).foregroundColor(.secondary)
-                    Text("版本 1.0.5（6）")
+                    Text("版本 1.0.6（7）")
                         .font(.footnote).foregroundColor(.secondary)
                 }
             }

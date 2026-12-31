@@ -77,6 +77,9 @@ final class WeiboAPI: ObservableObject {
     @Published var uid: String = ""
     @Published var myName: String = ""
     @Published var myAvatar: String = ""
+    @Published var myFollowing: String = ""
+    @Published var myFollowers: String = ""
+    @Published var myStatusesCount: String = ""
 
     private var st: String = ""
     private let base = "https://m.weibo.cn"
@@ -106,6 +109,7 @@ final class WeiboAPI: ObservableObject {
         cookieHeader = ""
         loggedIn = false
         uid = ""; myName = ""; myAvatar = ""
+        myFollowing = ""; myFollowers = ""; myStatusesCount = ""
         UserDefaults.standard.removeObject(forKey: "wb_uid")
         UserDefaults.standard.removeObject(forKey: "wb_name")
         UserDefaults.standard.removeObject(forKey: "wb_avatar")
@@ -187,6 +191,9 @@ final class WeiboAPI: ObservableObject {
             await MainActor.run {
                 self.myName = user.name
                 self.myAvatar = user.avatar
+                self.myFollowing = user.following
+                self.myFollowers = user.followers
+                self.myStatusesCount = user.statusesCount
                 UserDefaults.standard.set(user.name, forKey: "wb_name")
                 UserDefaults.standard.set(user.avatar, forKey: "wb_avatar")
             }
@@ -334,6 +341,105 @@ final class WeiboAPI: ObservableObject {
         try await userProfile(uid: uid).statuses
     }
 
+    func relationUsers(uid: String, kind: String, page: Int = 1, sinceID: String = "") async throws
+        -> (users: [WBUser], nextPage: Int, sinceID: String, hasMore: Bool) {
+        guard !uid.isEmpty else { throw WBError.api("无法识别用户 UID") }
+        let isFollowing = kind == "following"
+        var containers = [isFollowing ? "231051_-_followers_-\(uid)" : "231051_-_fans_-\(uid)"]
+        if isFollowing && uid == self.uid {
+            containers.append("231093_-_selffollowed")
+        }
+
+        var lastError: Error = WBError.api(isFollowing ? "关注列表加载失败" : "粉丝列表加载失败")
+        var emptyResult: (users: [WBUser], nextPage: Int, sinceID: String, hasMore: Bool)? = nil
+
+        for container in containers {
+            var path = "/api/container/getIndex?containerid=\(Self.enc(container))"
+                + "&luicode=10000011&lfid=100505\(Self.enc(uid))"
+                + "&type=uid&value=\(Self.enc(uid))"
+            if sinceID.isEmpty {
+                path += "&page=\(max(page, 1))"
+            } else {
+                path += "&since_id=\(Self.enc(sinceID))"
+            }
+
+            do {
+                let obj = try await request(path)
+                var users = Self.extractRelationUsers(obj)
+                if isFollowing && uid == self.uid {
+                    users = users.map { user in
+                        var copy = user
+                        copy.isFollowing = true
+                        return copy
+                    }
+                }
+                let data = obj["data"] as? [String: Any] ?? [:]
+                let cardlist = data["cardlistInfo"] as? [String: Any]
+                let rawSince = cardlist?["since_id"] ?? data["since_id"]
+                let nextSince = rawSince.map { "\($0)" } ?? ""
+                let validSince = (!nextSince.isEmpty && nextSince != "0" && nextSince != "-1")
+                    ? nextSince : ""
+                let result = (users: users, nextPage: page + 1,
+                              sinceID: validSince, hasMore: !users.isEmpty)
+                if !users.isEmpty { return result }
+                if emptyResult == nil { emptyResult = result }
+            } catch {
+                lastError = error
+            }
+        }
+
+        if let emptyResult = emptyResult { return emptyResult }
+        throw lastError
+    }
+
+    static func extractRelationUsers(_ obj: Any) -> [WBUser] {
+        var out: [WBUser] = []
+        var seen = Set<String>()
+
+        func add(_ dict: [String: Any]) {
+            let user = parseUser(dict)
+            guard !user.id.isEmpty, !user.name.isEmpty,
+                  seen.insert(user.id).inserted else { return }
+            out.append(user)
+        }
+
+        func collect(_ value: Any?) {
+            if let array = value as? [Any] {
+                for item in array { collect(item) }
+                return
+            }
+            guard let dict = value as? [String: Any] else { return }
+
+            if let users = dict["users"] as? [Any] {
+                for item in users {
+                    guard let itemDict = item as? [String: Any] else { continue }
+                    if let nested = itemDict["user"] as? [String: Any] {
+                        add(nested)
+                    } else {
+                        add(itemDict)
+                    }
+                }
+            }
+            if dict["mblog"] == nil,
+               let user = dict["user"] as? [String: Any] {
+                add(user)
+            }
+            collect(dict["card_group"])
+            collect(dict["cards"])
+        }
+
+        if let root = obj as? [String: Any] {
+            let data = root["data"] as? [String: Any]
+            collect(data?["cards"])
+            if out.isEmpty { collect(data?["users"]) }
+            if out.isEmpty { collect(root["cards"]) }
+            if out.isEmpty { collect(root["users"]) }
+        } else {
+            collect(obj)
+        }
+        return out
+    }
+
     func hotSearch() async throws -> [HotItem] {
         let cid = Self.enc("106003type=25&t=3&disable_hot=1&filter_type=realtimehot")
         let obj = try await request("/api/container/getIndex?containerid=\(cid)")
@@ -441,30 +547,119 @@ final class WeiboAPI: ObservableObject {
                followsMe: bool(d["follow_me"] ?? d["followMe"]))
     }
 
-    static func liveVideoURL(in dict: [String: Any]) -> String? {
-        let keys = ["video", "videoSrc", "video_src", "livePhotoVideo", "live_photo_video",
-                    "liveVideo", "live_video", "mov", "mp4"]
-        for k in keys {
-            if let v = dict[k] as? String, v.hasPrefix("http") { return v }
-            if let sub = dict[k] as? [String: Any] {
-                for kk in ["url", "src", "stream_url"] {
-                    if let v = sub[kk] as? String, v.hasPrefix("http") { return v }
-                }
-            }
+    static func normalizedLiveVideoURL(_ raw: String) -> String {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix("//") { value = "https:" + value }
+
+        // Weibo often wraps the original paired MOV as
+        // video.weibo.com/media/play?livephoto=<percent-encoded MOV URL>.
+        // Use the MOV itself: the wrapper/preview MP4 can be silent, while
+        // the original MOV carries the Live Photo audio and metadata.
+        if let components = URLComponents(string: value),
+           let livePhoto = components.queryItems?.first(where: { $0.name == "livephoto" })?.value,
+           livePhoto.hasPrefix("http") {
+            value = livePhoto
         }
-        var found: String? = nil
-        walk(dict) { d in
-            if found == nil {
-                for (k, v) in d {
-                    if let s = v as? String, s.hasPrefix("http"),
-                       (s.contains(".mov") || s.contains(".mp4")),
-                       k.lowercased().contains("video") || k.lowercased().contains("live") {
-                        found = s
+        if value.hasPrefix("http://") {
+            value = "https://" + String(value.dropFirst("http://".count))
+        }
+        return value
+    }
+
+    static func liveVideoURL(in dict: [String: Any]) -> String? {
+        var candidates: [(score: Int, order: Int, url: String)] = []
+        var order = 0
+
+        func add(_ raw: String, key: String) {
+            guard raw.hasPrefix("http") || raw.hasPrefix("//") else { return }
+            let url = normalizedLiveVideoURL(raw)
+            let lowerURL = url.lowercased()
+            let lowerKey = key.lowercased()
+            guard lowerURL.contains(".mov") || lowerURL.contains(".mp4") ||
+                  lowerURL.contains("livephoto") else { return }
+
+            var score = 0
+            if lowerURL.contains("livephoto.us.sinaimg.cn") { score += 120 }
+            if lowerURL.contains(".mov") { score += 90 }
+            if lowerURL.contains("livephoto") { score += 45 }
+            if lowerKey == "video" || lowerKey.contains("live") { score += 55 }
+            if lowerKey.contains("videosrc") || lowerKey.contains("video_src") { score += 10 }
+            if lowerURL.contains(".mp4") { score += 5 }
+            candidates.append((score, order, url))
+            order += 1
+        }
+
+        let keys = ["video", "live_photo", "livePhoto", "livePhotoVideo", "live_photo_video",
+                    "liveVideo", "live_video", "mov", "videoSrc", "video_src", "mp4"]
+        for key in keys {
+            if let value = dict[key] as? String {
+                add(value, key: key)
+            }
+            if let sub = dict[key] as? [String: Any] {
+                for subKey in ["url", "src", "stream_url"] {
+                    if let value = sub[subKey] as? String {
+                        add(value, key: key)
                     }
                 }
             }
         }
-        return found
+
+        walk(dict) { nested in
+            for (key, value) in nested {
+                guard let string = value as? String else { continue }
+                let lowerKey = key.lowercased()
+                if lowerKey.contains("video") || lowerKey.contains("live") {
+                    add(string, key: key)
+                }
+            }
+        }
+
+        return candidates.sorted {
+            if $0.score != $1.score { return $0.score > $1.score }
+            return $0.order < $1.order
+        }.first?.url
+    }
+
+    static func statusLivePhotoURLs(_ dict: [String: Any], picCount: Int) -> [Int: String] {
+        var liveURLs: [String] = []
+        if let array = dict["live_photo"] as? [Any] {
+            for item in array {
+                if let string = item as? String, string.hasPrefix("http") {
+                    liveURLs.append(normalizedLiveVideoURL(string))
+                } else if let nested = item as? [String: Any],
+                          let url = liveVideoURL(in: nested) {
+                    liveURLs.append(url)
+                }
+            }
+        } else if let string = dict["live_photo"] as? String, string.hasPrefix("http") {
+            liveURLs.append(normalizedLiveVideoURL(string))
+        }
+
+        var result: [Int: String] = [:]
+        if let picVideo = dict["pic_video"] as? String {
+            // Format: "0:<live-photo-id>,2:<live-photo-id>".
+            for pair in picVideo.split(separator: ",") {
+                let parts = pair.split(separator: ":", maxSplits: 1).map(String.init)
+                guard parts.count == 2, let index = Int(parts[0]) else { continue }
+                let mediaID = parts[1].trimmingCharacters(in: .whitespaces)
+                if let matched = liveURLs.first(where: { $0.contains(mediaID) }) {
+                    result[index] = matched
+                } else if !mediaID.isEmpty {
+                    result[index] = "https://livephoto.us.sinaimg.cn/\(mediaID).mov"
+                }
+            }
+        }
+
+        if result.isEmpty, !liveURLs.isEmpty {
+            if liveURLs.count == picCount {
+                for (index, url) in liveURLs.enumerated() {
+                    result[index] = url
+                }
+            } else if picCount == 1 {
+                result[0] = liveURLs[0]
+            }
+        }
+        return result
     }
 
     static func parseStatus(_ d: [String: Any]) -> WBStatus? {
@@ -472,24 +667,45 @@ final class WeiboAPI: ObservableObject {
               d["text"] != nil || d["raw_text"] != nil || d["pics"] != nil ||
               d["pic_infos"] != nil || d["page_info"] != nil ||
               d["retweeted_status"] != nil else { return nil }
-        var pics: [WBPic] = []
+        var arrayPics: [WBPic] = []
         if let arr = d["pics"] as? [[String: Any]] {
             for p in arr {
-                let u = ((p["large"] as? [String: Any])?["url"] as? String) ?? (p["url"] as? String)
+                let u = ((p["largest"] as? [String: Any])?["url"] as? String)
+                    ?? ((p["original"] as? [String: Any])?["url"] as? String)
+                    ?? ((p["large"] as? [String: Any])?["url"] as? String)
+                    ?? (p["url"] as? String)
                 guard let url = u else { continue }
-                pics.append(WBPic(url: url, liveVideo: liveVideoURL(in: p)))
+                arrayPics.append(WBPic(url: url, liveVideo: liveVideoURL(in: p)))
             }
         }
-        if pics.isEmpty, let infos = d["pic_infos"] as? [String: Any] {
+
+        var infoPics: [WBPic] = []
+        if let infos = d["pic_infos"] as? [String: Any] {
             let order = (d["pic_ids"] as? [Any])?.map { "\($0)" } ?? Array(infos.keys)
             for pid in order {
                 guard let info = infos[pid] as? [String: Any] else { continue }
-                let u = ((info["large"] as? [String: Any])?["url"] as? String)
+                let u = ((info["largest"] as? [String: Any])?["url"] as? String)
                     ?? ((info["original"] as? [String: Any])?["url"] as? String)
+                    ?? ((info["large"] as? [String: Any])?["url"] as? String)
                     ?? (info["url"] as? String)
                 guard let url = u else { continue }
-                pics.append(WBPic(url: url, liveVideo: liveVideoURL(in: info)))
+                infoPics.append(WBPic(url: url, liveVideo: liveVideoURL(in: info)))
             }
+        }
+
+        // pic_infos is where a Live Photo's original paired MOV (with
+        // audio) lives; pics[] may only carry a silent MP4 preview.
+        var pics = infoPics.count >= arrayPics.count && !infoPics.isEmpty ? infoPics : arrayPics
+        if pics.count == arrayPics.count {
+            for index in pics.indices where index < infoPics.count {
+                if let live = infoPics[index].liveVideo {
+                    pics[index].liveVideo = live
+                }
+            }
+        }
+        for (index, liveURL) in statusLivePhotoURLs(d, picCount: pics.count)
+        where pics.indices.contains(index) {
+            pics[index].liveVideo = liveURL
         }
         if pics.isEmpty, let b = d["bmiddle_pic"] as? String { pics = [WBPic(url: b)] }
         var video: String? = nil

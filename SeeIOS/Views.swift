@@ -1,4 +1,5 @@
 import SwiftUI
+import AVFoundation
 import AVKit
 import Photos
 import WebKit
@@ -563,8 +564,16 @@ struct UserProfileView: View {
                 Spacer()
             }
             HStack(spacing: 28) {
-                countView(value: user.following, title: "关注")
-                countView(value: user.followers, title: "粉丝")
+                NavigationLink(destination: RelationListView(
+                    uid: user.id, kind: "following", title: "\(user.name)关注的博主")) {
+                    countView(value: user.following, title: "关注")
+                }
+                .buttonStyle(.plain)
+                NavigationLink(destination: RelationListView(
+                    uid: user.id, kind: "fans", title: "\(user.name)的粉丝")) {
+                    countView(value: user.followers, title: "粉丝")
+                }
+                .buttonStyle(.plain)
                 countView(value: user.statusesCount, title: "微博")
                 Spacer()
                 if !user.id.isEmpty && user.id != api.uid {
@@ -588,9 +597,11 @@ struct UserProfileView: View {
 
     private func countView(value: String, title: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(value.isEmpty ? "-" : value).font(.headline)
+            Text(value.isEmpty ? "-" : value)
+                .font(.headline).foregroundColor(.primary)
             Text(title).font(.caption).foregroundColor(.secondary)
         }
+        .contentShape(Rectangle())
     }
 
     private var followingTitle: String {
@@ -871,13 +882,25 @@ struct LivePhotoView: View {
         let item = AVPlayerItem(url: videoURL)
         let newPlayer = AVPlayer(playerItem: item)
         newPlayer.actionAtItemEnd = .pause
+        newPlayer.isMuted = false
+        newPlayer.volume = 1
         player = newPlayer
         return newPlayer
     }
 
+    private func activateAudioSession() {
+        // Without .playback, the iPhone silent switch mutes Live Photo
+        // audio even though the paired MOV has an audio track.
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance().setActive(true)
+    }
+
     private func startAutoplay() {
         guard isActive, !playing, !finished, !hasStarted else { return }
+        activateAudioSession()
         let player = makePlayerIfNeeded()
+        player.isMuted = false
+        player.volume = 1
         hasStarted = true
         player.seek(to: .zero)
         player.play()
@@ -889,13 +912,19 @@ struct LivePhotoView: View {
             player?.pause()
             playing = false
         } else if finished {
+            activateAudioSession()
             let player = makePlayerIfNeeded()
+            player.isMuted = false
+            player.volume = 1
             finished = false
             hasStarted = true
             player.seek(to: .zero)
             player.play()
             playing = true
         } else if let player = player, hasStarted {
+            activateAudioSession()
+            player.isMuted = false
+            player.volume = 1
             player.play()
             playing = true
         } else {
@@ -972,8 +1001,9 @@ func saveVideo(_ urlString: String) {
 func saveLivePhoto(_ pic: WBPic) {
     guard let video = pic.liveVideo else { saveImage(pic.url); return }
     toast("保存 Live 图中…")
-    let ext = video.lowercased().contains(".mov") ? "mov" : "mp4"
-    downloadToTemp(pic.url, ext: "jpg") { imgFile in
+    let ext = mediaFileExtension(for: video, defaultExt: "mov")
+    let imageExt = mediaFileExtension(for: pic.url, defaultExt: "jpg")
+    downloadToTemp(pic.url, ext: imageExt) { imgFile in
         downloadToTemp(video, ext: ext) { vidFile in
             guard let imgFile = imgFile, let vidFile = vidFile else {
                 DispatchQueue.main.async { toast("Live 图下载失败") }
@@ -1348,6 +1378,175 @@ struct DiscoverView: View {
 
 // MARK: - profile & settings
 
+struct RelationListView: View {
+    @EnvironmentObject var api: WeiboAPI
+    let uid: String
+    let kind: String
+    let title: String
+    @State private var users: [WBUser] = []
+    @State private var page = 1
+    @State private var sinceID = ""
+    @State private var hasMore = true
+    @State private var loading = false
+    @State private var error: String? = nil
+    @State private var searchText = ""
+    @State private var lastAutoKey = ""
+
+    var body: some View {
+        let visible = searchText.isEmpty ? users : users.filter {
+            $0.name.localizedCaseInsensitiveContains(searchText) ||
+            $0.description.localizedCaseInsensitiveContains(searchText)
+        }
+        return List {
+            if let error = error, users.isEmpty {
+                VStack(spacing: 10) {
+                    Text(error).foregroundColor(.red).multilineTextAlignment(.center)
+                    Button("重新加载") { Task { await load(reset: true) } }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+            }
+            if users.isEmpty && !loading && error == nil {
+                Text(kind == "following" ? "暂无已关注博主，或接口未返回，下拉刷新" : "暂无粉丝，或接口未返回，下拉刷新")
+                    .foregroundColor(.secondary).font(.footnote)
+            }
+            ForEach(Array(visible.enumerated()), id: \.element.id) { index, user in
+                NavigationLink(destination: UserProfileView(user: user)) {
+                    HStack(spacing: 12) {
+                        AsyncImage(url: URL(string: user.avatar)) { img in
+                            img.resizable().scaledToFill()
+                        } placeholder: { Color.gray.opacity(0.3) }
+                        .frame(width: 48, height: 48).clipShape(Circle())
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(user.name)
+                                .font(.subheadline.bold())
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+                            if !user.description.isEmpty {
+                                Text(user.description)
+                                    .font(.caption).foregroundColor(.secondary)
+                                    .lineLimit(2)
+                            }
+                            if !user.followers.isEmpty {
+                                Text("粉丝 \(user.followers)")
+                                    .font(.caption2).foregroundColor(.secondary)
+                            }
+                        }
+                        Spacer()
+                        if user.followsMe {
+                            Text("互相关注")
+                                .font(.caption2).foregroundColor(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .onAppear {
+                    if searchText.isEmpty && index >= visible.count - 3 {
+                        autoLoadMore()
+                    }
+                }
+            }
+            if !users.isEmpty {
+                VStack(spacing: 6) {
+                    Button(loading ? "加载中…" : (hasMore ? "加载更多" : "没有更多了")) {
+                        Task { await load(reset: false) }
+                    }
+                    .disabled(loading || !hasMore)
+                    Text("已加载 \(users.count) 人")
+                        .font(.caption).foregroundColor(.secondary)
+                    if let error = error {
+                        Text(error).font(.caption).foregroundColor(.red)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+            }
+        }
+        .listStyle(.plain)
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $searchText, prompt: "搜索已加载博主")
+        .refreshable { await load(reset: true) }
+        .task { if users.isEmpty { await load(reset: true) } }
+    }
+
+    func autoLoadMore() {
+        let key = "\(page)-\(sinceID)-\(users.count)"
+        guard !loading, hasMore, lastAutoKey != key else { return }
+        lastAutoKey = key
+        Task { await load(reset: false) }
+    }
+
+    func load(reset: Bool) async {
+        guard !loading else { return }
+        guard !uid.isEmpty else {
+            error = "无法识别用户 UID，请下拉刷新我的主页后再试"
+            return
+        }
+        if reset {
+            page = 1
+            sinceID = ""
+            hasMore = true
+            lastAutoKey = ""
+        }
+        guard hasMore else { return }
+
+        loading = true
+        defer { loading = false }
+        let targetNew = reset ? 30 : 20
+        let maxPages = reset ? 3 : 2
+        var collected = reset ? [] : users
+        var added = 0
+        var pages = 0
+        var currentPage = page
+        var currentSince = sinceID
+        var nextPage = page
+        var nextSince = sinceID
+        var more = hasMore
+
+        do {
+            while pages < maxPages {
+                let result = try await api.relationUsers(
+                    uid: uid,
+                    kind: kind,
+                    page: currentPage,
+                    sinceID: currentSince
+                )
+                pages += 1
+                let known = Set(collected.map { $0.id })
+                let fresh = result.users.filter { !known.contains($0.id) }
+                collected += fresh
+                added += fresh.count
+                users = collected
+                nextPage = result.nextPage
+                nextSince = result.sinceID
+                more = result.hasMore && !result.users.isEmpty
+
+                if added >= targetNew || !more { break }
+                if !result.sinceID.isEmpty && result.sinceID != currentSince {
+                    currentSince = result.sinceID
+                } else {
+                    currentSince = ""
+                    currentPage = result.nextPage
+                }
+            }
+            page = nextPage
+            sinceID = nextSince
+            hasMore = more
+            error = nil
+            if !reset {
+                toast(added > 0 ? "已加载 \(added) 人，共 \(users.count) 人" : "没有加载到更多博主")
+            }
+        } catch {
+            self.error = error.localizedDescription
+            if !users.isEmpty {
+                toast("加载失败：\(error.localizedDescription)")
+            }
+        }
+    }
+}
+
 struct ProfileView: View {
     @EnvironmentObject var api: WeiboAPI
     @EnvironmentObject var settings: AppSettings
@@ -1357,14 +1556,39 @@ struct ProfileView: View {
     var body: some View {
         NavigationView {
             List {
-                HStack(spacing: 12) {
-                    AsyncImage(url: URL(string: api.myAvatar)) { img in
-                        img.resizable().scaledToFill()
-                    } placeholder: { Color.gray.opacity(0.3) }
-                    .frame(width: 56, height: 56).clipShape(Circle())
-                    VStack(alignment: .leading) {
-                        Text(api.myName.isEmpty ? "我的微博" : api.myName).font(.headline)
-                        Text("UID \(api.uid)").font(.caption).foregroundColor(.secondary)
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 12) {
+                        AsyncImage(url: URL(string: api.myAvatar)) { img in
+                            img.resizable().scaledToFill()
+                        } placeholder: { Color.gray.opacity(0.3) }
+                        .frame(width: 56, height: 56).clipShape(Circle())
+                        VStack(alignment: .leading) {
+                            Text(api.myName.isEmpty ? "我的微博" : api.myName).font(.headline)
+                            Text("UID \(api.uid)").font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                    HStack(spacing: 28) {
+                        NavigationLink(destination: RelationListView(
+                            uid: api.uid, kind: "following", title: "我关注的博主")) {
+                            profileCount(value: api.myFollowing, title: "关注")
+                        }
+                        .buttonStyle(.plain)
+                        NavigationLink(destination: RelationListView(
+                            uid: api.uid, kind: "fans", title: "我的粉丝")) {
+                            profileCount(value: api.myFollowers, title: "粉丝")
+                        }
+                        .buttonStyle(.plain)
+                        profileCount(value: api.myStatusesCount, title: "微博")
+                    }
+                }
+                Section("关注与粉丝") {
+                    NavigationLink(destination: RelationListView(
+                        uid: api.uid, kind: "following", title: "我关注的博主")) {
+                        Label("我关注的博主", systemImage: "person.2.fill")
+                    }
+                    NavigationLink(destination: RelationListView(
+                        uid: api.uid, kind: "fans", title: "我的粉丝")) {
+                        Label("我的粉丝", systemImage: "person.crop.circle.badge.checkmark")
                     }
                 }
                 Section("我的微博") {
@@ -1417,9 +1641,19 @@ struct ProfileView: View {
         }.navigationViewStyle(.stack)
     }
 
+    private func profileCount(value: String, title: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(value.isEmpty ? "-" : value)
+                .font(.headline).foregroundColor(.primary)
+            Text(title).font(.caption).foregroundColor(.secondary)
+        }
+        .contentShape(Rectangle())
+    }
+
     func loadMine() async {
         try? await api.refreshConfig()
         if !api.uid.isEmpty {
+            try? await api.fetchMyProfile()
             myStatuses = (try? await api.userStatuses(uid: api.uid)) ?? []
         }
     }

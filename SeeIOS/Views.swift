@@ -80,7 +80,12 @@ struct RootView: View {
             toastMsg = n.object as? String
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { toastMsg = nil }
         }
-        .task { if api.loggedIn { _ = try? await api.refreshConfig() } }
+        .task {
+            if api.loggedIn {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                _ = try? await api.refreshConfig()
+            }
+        }
     }
 }
 
@@ -235,6 +240,11 @@ struct HomeView: View {
                         Button("重新加载") { Task { await load(reset: true) } }
                         Button("重新登录") { api.logout() }
                     }
+                } else if statuses.isEmpty && loading {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text("首页加载中…").foregroundColor(.secondary)
+                    }
                 } else {
                     let visible = settings.filtered(statuses)
                     List {
@@ -289,8 +299,8 @@ struct HomeView: View {
         // contain mostly duplicates/ads. Keep paging until this action has
         // actually added a useful number of new posts, instead of making
         // one tap look like it did nothing.
-        let targetNew = reset ? 20 : 10
-        let maxPages = reset ? 4 : 3
+        let targetNew = reset ? 10 : 10
+        let maxPages = reset ? 2 : 3
         var cursor = reset ? "" : maxID
         var collected = reset ? [] : statuses
         var added = 0
@@ -1950,7 +1960,7 @@ struct ProfileView: View {
                 Section("关于") {
                     Text("See iOS 版：按安卓 See 2.3.0.1 的功能重写。登录走微博官方网页，账号数据只存在本机。")
                         .font(.footnote).foregroundColor(.secondary)
-                    Text("版本 1.0.9（10）")
+                    Text("版本 1.0.10（11）")
                         .font(.footnote).foregroundColor(.secondary)
                 }
             }

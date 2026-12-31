@@ -9,6 +9,8 @@ struct WBUser: Identifiable, Hashable {
     var followers: String = ""
     var following: String = ""
     var statusesCount: String = ""
+    var isFollowing: Bool = false
+    var followsMe: Bool = false
 }
 
 struct WBPic: Identifiable, Hashable {
@@ -255,9 +257,81 @@ final class WeiboAPI: ObservableObject {
         throw lastError
     }
 
+    func userInfo(uid: String) async throws -> WBUser? {
+        guard !uid.isEmpty else { return nil }
+        let obj = try await request("/api/container/getIndex?type=uid&value=\(Self.enc(uid))")
+        guard let info = (obj["data"] as? [String: Any])?["userInfo"] as? [String: Any] else {
+            return nil
+        }
+        return Self.parseUser(info)
+    }
+
+    func userProfile(uid: String, page: Int = 1, sinceID: String = "") async throws
+        -> (user: WBUser?, statuses: [WBStatus], nextPage: Int, sinceID: String, hasMore: Bool) {
+        guard !uid.isEmpty else { throw WBError.api("无法识别博主 UID") }
+
+        var fallbackUser: WBUser? = nil
+        if page == 1 && sinceID.isEmpty {
+            // The dedicated profile endpoint is the one that reliably carries
+            // following/follow_me and the full counts.
+            fallbackUser = try? await userInfo(uid: uid)
+        }
+
+        let containers = sinceID.isEmpty
+            ? ["107603\(uid)", "230413\(uid)_-_WEIBO_SECOND_PROFILE_WEIBO"]
+            : ["107603\(uid)"]
+        var lastError: Error = WBError.api("博主主页加载失败")
+        var emptyResult: (user: WBUser?, statuses: [WBStatus], nextPage: Int, sinceID: String, hasMore: Bool)? = nil
+
+        for container in containers {
+            var path = "/api/container/getIndex?type=uid&value=\(Self.enc(uid))"
+                + "&containerid=\(Self.enc(container))&luicode=10000011&lfid=100505\(Self.enc(uid))"
+            if sinceID.isEmpty {
+                path += "&page=\(max(page, 1))"
+            } else {
+                path += "&since_id=\(Self.enc(sinceID))"
+            }
+
+            do {
+                let obj = try await request(path)
+                let data = obj["data"] as? [String: Any] ?? [:]
+                let list = Self.extractStatuses(obj)
+                var user = (data["userInfo"] as? [String: Any]).map(Self.parseUser) ?? fallbackUser
+                if var merged = user, let fallback = fallbackUser, merged.id == fallback.id {
+                    if merged.name.isEmpty { merged.name = fallback.name }
+                    if merged.avatar.isEmpty { merged.avatar = fallback.avatar }
+                    if merged.description.isEmpty { merged.description = fallback.description }
+                    if merged.followers.isEmpty { merged.followers = fallback.followers }
+                    if merged.following.isEmpty { merged.following = fallback.following }
+                    if merged.statusesCount.isEmpty { merged.statusesCount = fallback.statusesCount }
+                    merged.isFollowing = fallback.isFollowing
+                    merged.followsMe = fallback.followsMe
+                    user = merged
+                }
+
+                let cardlist = data["cardlistInfo"] as? [String: Any]
+                let rawSince = cardlist?["since_id"] ?? data["since_id"]
+                let nextSince = rawSince.map { "\($0)" } ?? ""
+                let validSince = (!nextSince.isEmpty && nextSince != "0" && nextSince != "-1")
+                    ? nextSince : ""
+                let result = (user: user, statuses: list, nextPage: page + 1,
+                              sinceID: validSince, hasMore: !list.isEmpty)
+                if !list.isEmpty { return result }
+                if emptyResult == nil { emptyResult = result }
+            } catch {
+                lastError = error
+            }
+        }
+
+        if let emptyResult = emptyResult { return emptyResult }
+        if let fallbackUser = fallbackUser {
+            return (fallbackUser, [], page + 1, "", false)
+        }
+        throw lastError
+    }
+
     func userStatuses(uid: String) async throws -> [WBStatus] {
-        let obj = try await request("/api/container/getIndex?type=uid&value=\(uid)&containerid=107603\(uid)")
-        return Self.extractStatuses(obj)
+        try await userProfile(uid: uid).statuses
     }
 
     func hotSearch() async throws -> [HotItem] {
@@ -317,6 +391,19 @@ final class WeiboAPI: ObservableObject {
     func post(text: String) async throws {
         _ = try await request("/api/statuses/update", method: "POST", form: ["content": text])
     }
+    func follow(uid: String) async throws {
+        _ = try? await refreshConfig()
+        _ = try await request("/api/friendships/create", method: "POST", form: ["uid": uid])
+    }
+    func unfollow(uid: String) async throws {
+        _ = try? await refreshConfig()
+        do {
+            // Weibo's historical endpoint spelling is "destory".
+            _ = try await request("/api/friendships/destory", method: "POST", form: ["uid": uid])
+        } catch {
+            _ = try await request("/api/friendships/destroy", method: "POST", form: ["uid": uid])
+        }
+    }
 
     // MARK: - parsing helpers
 
@@ -335,14 +422,23 @@ final class WeiboAPI: ObservableObject {
         return t.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    static func bool(_ v: Any?) -> Bool {
+        if let b = v as? Bool { return b }
+        if let i = v as? Int { return i != 0 }
+        if let s = v as? String { return s == "1" || s.lowercased() == "true" }
+        return false
+    }
+
     static func parseUser(_ d: [String: Any]) -> WBUser {
         WBUser(id: "\(d["id"] ?? "")",
                name: d["screen_name"] as? String ?? "",
-               avatar: (d["profile_image_url"] as? String) ?? (d["avatar_hd"] as? String) ?? "",
+               avatar: (d["avatar_hd"] as? String) ?? (d["profile_image_url"] as? String) ?? "",
                description: d["description"] as? String ?? "",
-               followers: "\(d["followers_count"] ?? "")",
-               following: "\(d["follow_count"] ?? "")",
-               statusesCount: "\(d["statuses_count"] ?? "")")
+               followers: "\(d["followers_count"] ?? d["followers_count_str"] ?? "")",
+               following: "\(d["follow_count"] ?? d["following_count"] ?? d["friends_count"] ?? "")",
+               statusesCount: "\(d["statuses_count"] ?? d["statuses_count_str"] ?? "")",
+               isFollowing: bool(d["following"]),
+               followsMe: bool(d["follow_me"] ?? d["followMe"]))
     }
 
     static func liveVideoURL(in dict: [String: Any]) -> String? {

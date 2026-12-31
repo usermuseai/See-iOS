@@ -237,9 +237,7 @@ struct HomeView: View {
                     let visible = settings.filtered(statuses)
                     List {
                         ForEach(Array(visible.enumerated()), id: \.element.id) { index, s in
-                            NavigationLink(destination: DetailView(status: s)) {
-                                StatusRow(status: s)
-                            }
+                            StatusRow(status: s)
                             .onAppear {
                                 if index >= visible.count - 3 {
                                     autoLoadMore()
@@ -335,34 +333,117 @@ struct HomeView: View {
 struct StatusRow: View {
     let status: WBStatus
     var isDetail: Bool = false
+    var linkAuthor: Bool = true
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                AsyncImage(url: URL(string: status.user.avatar)) { img in
-                    img.resizable().scaledToFill()
-                } placeholder: { Color.gray.opacity(0.3) }
-                .frame(width: 40, height: 40).clipShape(Circle())
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(status.user.name).font(.subheadline.bold()).lineLimit(1)
-                    Text("\(status.createdAt) \(status.source)")
-                        .font(.caption).foregroundColor(.secondary).lineLimit(1)
-                }
-            }
-            if !status.text.isEmpty {
-                Text(status.text).font(.body)
-                    .lineLimit(isDetail ? nil : 12)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            authorHeader
+            statusText
             if let rt = status.retweeted {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("@\(rt.value.user.name)：\(rt.value.text)")
-                        .font(.subheadline).foregroundColor(.secondary)
-                        .lineLimit(isDetail ? nil : 8)
-                    PicGrid(pics: rt.value.pics)
-                }
-                .padding(8).background(Color.secondary.opacity(0.08)).cornerRadius(8)
+                retweetedView(rt.value)
             }
             PicGrid(pics: status.pics)
+            countsView
+        }
+        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private var authorHeader: some View {
+        if linkAuthor && !status.user.id.isEmpty {
+            NavigationLink(destination: UserProfileView(user: status.user)) {
+                authorHeaderContent
+            }
+            .buttonStyle(.plain)
+        } else {
+            authorHeaderContent
+        }
+    }
+
+    private var authorHeaderContent: some View {
+        HStack(spacing: 10) {
+            AsyncImage(url: URL(string: status.user.avatar)) { img in
+                img.resizable().scaledToFill()
+            } placeholder: { Color.gray.opacity(0.3) }
+            .frame(width: 40, height: 40).clipShape(Circle())
+            VStack(alignment: .leading, spacing: 2) {
+                Text(status.user.name)
+                    .font(.subheadline.bold())
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                Text("\(status.createdAt) \(status.source)")
+                    .font(.caption).foregroundColor(.secondary).lineLimit(1)
+            }
+            Spacer()
+        }
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private var statusText: some View {
+        if !status.text.isEmpty {
+            if isDetail {
+                statusTextContent
+            } else {
+                NavigationLink(destination: DetailView(status: status)) {
+                    statusTextContent
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var statusTextContent: some View {
+        Text(status.text).font(.body)
+            .foregroundColor(.primary)
+            .lineLimit(isDetail ? nil : 12)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+    }
+
+    private func retweetedView(_ rt: WBStatus) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !rt.user.id.isEmpty {
+                NavigationLink(destination: UserProfileView(user: rt.user)) {
+                    Text("@\(rt.user.name)")
+                        .font(.subheadline.bold())
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Text("@\(rt.user.name)")
+                    .font(.subheadline.bold())
+                    .lineLimit(1)
+            }
+            NavigationLink(destination: DetailView(status: rt)) {
+                Text(rt.text.isEmpty ? "查看原文" : rt.text)
+                    .font(.subheadline).foregroundColor(.secondary)
+                    .lineLimit(isDetail ? nil : 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            PicGrid(pics: rt.pics)
+        }
+        .padding(8).background(Color.secondary.opacity(0.08)).cornerRadius(8)
+    }
+
+    @ViewBuilder
+    private var countsView: some View {
+        if isDetail {
+            countsContent
+        } else {
+            NavigationLink(destination: DetailView(status: status)) {
+                countsContent
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var countsContent: some View {
+        VStack(alignment: .leading, spacing: 6) {
             if status.videoURL != nil {
                 Label("视频", systemImage: "play.rectangle.fill")
                     .font(.footnote).foregroundColor(.secondary)
@@ -375,7 +456,222 @@ struct StatusRow: View {
             }
             .font(.footnote).foregroundColor(.secondary)
         }
-        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+}
+
+struct UserProfileView: View {
+    @EnvironmentObject var api: WeiboAPI
+    @EnvironmentObject var settings: AppSettings
+    let initialUser: WBUser
+    @State private var user: WBUser
+    @State private var statuses: [WBStatus] = []
+    @State private var page = 1
+    @State private var sinceID = ""
+    @State private var hasMore = true
+    @State private var loading = false
+    @State private var followingBusy = false
+    @State private var error: String? = nil
+    @State private var lastAutoKey = ""
+
+    init(user: WBUser) {
+        initialUser = user
+        _user = State(initialValue: user)
+    }
+
+    var body: some View {
+        let visible = settings.filtered(statuses)
+        return List {
+            profileHeader
+            if let error = error, statuses.isEmpty {
+                VStack(spacing: 10) {
+                    Text(error).foregroundColor(.red).multilineTextAlignment(.center)
+                    Button("重新加载") { Task { await load(reset: true) } }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+            }
+            Section("全部微博") {
+                if statuses.isEmpty && !loading && error == nil {
+                    Text("暂无微博或接口未返回，下拉刷新")
+                        .foregroundColor(.secondary).font(.footnote)
+                }
+                ForEach(Array(visible.enumerated()), id: \.element.id) { index, s in
+                    StatusRow(status: s, linkAuthor: false)
+                        .onAppear {
+                            if index >= visible.count - 3 {
+                                autoLoadMore()
+                            }
+                        }
+                }
+                if !statuses.isEmpty {
+                    VStack(spacing: 6) {
+                        Button(loading ? "加载中…" : (hasMore ? "加载更多" : "没有更多了")) {
+                            Task { await load(reset: false) }
+                        }
+                        .disabled(loading || !hasMore)
+                        Text("已加载 \(statuses.count) 条")
+                            .font(.caption).foregroundColor(.secondary)
+                        if let error = error {
+                            Text(error).font(.caption).foregroundColor(.red)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                }
+            }
+        }
+        .listStyle(.plain)
+        .navigationTitle(user.name.isEmpty ? "博主主页" : user.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .refreshable { await load(reset: true) }
+        .task { if statuses.isEmpty { await load(reset: true) } }
+    }
+
+    private var profileHeader: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                AsyncImage(url: URL(string: user.avatar)) { img in
+                    img.resizable().scaledToFill()
+                } placeholder: { Color.gray.opacity(0.3) }
+                .frame(width: 64, height: 64).clipShape(Circle())
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(user.name.isEmpty ? "博主" : user.name)
+                        .font(.title3.bold()).lineLimit(1)
+                    Text("UID \(user.id)")
+                        .font(.caption).foregroundColor(.secondary)
+                    if !user.description.isEmpty {
+                        Text(user.description)
+                            .font(.subheadline).foregroundColor(.secondary)
+                            .lineLimit(3)
+                    }
+                }
+                Spacer()
+            }
+            HStack(spacing: 28) {
+                countView(value: user.following, title: "关注")
+                countView(value: user.followers, title: "粉丝")
+                countView(value: user.statusesCount, title: "微博")
+                Spacer()
+                if !user.id.isEmpty && user.id != api.uid {
+                    Button(followingTitle) { Task { await toggleFollow() } }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(followingBusy)
+                }
+            }
+        }
+        .padding(.vertical, 8)
+    }
+
+    private func countView(value: String, title: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(value.isEmpty ? "-" : value).font(.headline)
+            Text(title).font(.caption).foregroundColor(.secondary)
+        }
+    }
+
+    private var followingTitle: String {
+        if followingBusy { return "处理中…" }
+        if user.isFollowing { return user.followsMe ? "互相关注" : "已关注" }
+        return user.followsMe ? "回关" : "关注"
+    }
+
+    func toggleFollow() async {
+        guard !followingBusy, !user.id.isEmpty else { return }
+        followingBusy = true
+        defer { followingBusy = false }
+        do {
+            if user.isFollowing {
+                try await api.unfollow(uid: user.id)
+                user.isFollowing = false
+                toast("已取消关注")
+            } else {
+                try await api.follow(uid: user.id)
+                user.isFollowing = true
+                toast("已关注")
+            }
+        } catch {
+            toast("操作失败：\(error.localizedDescription)")
+        }
+    }
+
+    func autoLoadMore() {
+        let key = "\(page)-\(sinceID)-\(statuses.count)"
+        guard !loading, hasMore, lastAutoKey != key else { return }
+        lastAutoKey = key
+        Task { await load(reset: false) }
+    }
+
+    func load(reset: Bool) async {
+        guard !loading else { return }
+        guard !user.id.isEmpty else {
+            error = "无法识别博主 UID"
+            return
+        }
+        if reset {
+            page = 1
+            sinceID = ""
+            hasMore = true
+            lastAutoKey = ""
+        }
+        guard hasMore else { return }
+
+        loading = true
+        defer { loading = false }
+        let targetNew = reset ? 20 : 10
+        let maxPages = reset ? 4 : 3
+        var collected = reset ? [] : statuses
+        var added = 0
+        var pages = 0
+        var currentPage = page
+        var currentSince = sinceID
+        var nextPage = page
+        var nextSince = sinceID
+        var more = hasMore
+
+        do {
+            while pages < maxPages {
+                let result = try await api.userProfile(
+                    uid: user.id,
+                    page: currentPage,
+                    sinceID: currentSince
+                )
+                pages += 1
+                if let fetchedUser = result.user {
+                    user = fetchedUser
+                }
+                let known = Set(collected.map { $0.id })
+                let fresh = result.statuses.filter { !known.contains($0.id) }
+                collected += fresh
+                added += fresh.count
+                statuses = collected
+                nextPage = result.nextPage
+                nextSince = result.sinceID
+                more = result.hasMore && !result.statuses.isEmpty
+
+                if added >= targetNew || !more { break }
+                if !result.sinceID.isEmpty && result.sinceID != currentSince {
+                    currentSince = result.sinceID
+                } else {
+                    currentSince = ""
+                    currentPage = result.nextPage
+                }
+            }
+            page = nextPage
+            sinceID = nextSince
+            hasMore = more
+            error = nil
+            if !reset {
+                toast(added > 0 ? "已加载 \(added) 条，共 \(statuses.count) 条"
+                                : "没有加载到新微博")
+            }
+        } catch {
+            self.error = error.localizedDescription
+            if !statuses.isEmpty {
+                toast("加载失败：\(error.localizedDescription)")
+            }
+        }
     }
 }
 
@@ -660,10 +956,31 @@ struct DetailView: View {
                     Text("暂无评论或评论加载失败，下拉刷新").foregroundColor(.secondary).font(.footnote)
                 }
                 ForEach(comments) { c in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(c.user.name).font(.subheadline.bold())
-                        Text(c.text).font(.body)
-                        Text("\(c.createdAt) · 赞 \(c.likes)").font(.caption).foregroundColor(.secondary)
+                    HStack(alignment: .top, spacing: 10) {
+                        if !c.user.id.isEmpty {
+                            NavigationLink(destination: UserProfileView(user: c.user)) {
+                                AsyncImage(url: URL(string: c.user.avatar)) { img in
+                                    img.resizable().scaledToFill()
+                                } placeholder: { Color.gray.opacity(0.3) }
+                                .frame(width: 36, height: 36).clipShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            if !c.user.id.isEmpty {
+                                NavigationLink(destination: UserProfileView(user: c.user)) {
+                                    Text(c.user.name)
+                                        .font(.subheadline.bold())
+                                        .foregroundColor(.primary)
+                                }
+                                .buttonStyle(.plain)
+                            } else {
+                                Text(c.user.name).font(.subheadline.bold())
+                            }
+                            Text(c.text).font(.body)
+                            Text("\(c.createdAt) · 赞 \(c.likes)")
+                                .font(.caption).foregroundColor(.secondary)
+                        }
                     }
                 }
             }
@@ -788,7 +1105,7 @@ struct DiscoverView: View {
                 if !results.isEmpty {
                     Section("搜索结果") {
                         ForEach(settings.filtered(results)) { s in
-                            NavigationLink(destination: DetailView(status: s)) { StatusRow(status: s) }
+                            StatusRow(status: s)
                         }
                     }
                 }
@@ -861,7 +1178,7 @@ struct ProfileView: View {
                         Text("下拉刷新加载").foregroundColor(.secondary).font(.footnote)
                     }
                     ForEach(myStatuses) { s in
-                        NavigationLink(destination: DetailView(status: s)) { StatusRow(status: s) }
+                        StatusRow(status: s, linkAuthor: false)
                     }
                 }
                 Section("主题色") {

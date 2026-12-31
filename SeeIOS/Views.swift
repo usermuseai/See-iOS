@@ -88,6 +88,15 @@ struct LoginView: View {
     @EnvironmentObject var api: WeiboAPI
     @State private var checking = false
     @State private var message = "在微博官方登录页登录，登录成功后点下方「完成登录」"
+    @State private var entry = 0
+    @State private var reloadTick = 0
+
+    private let entries = [
+        "https://passport.weibo.com/sso/signin?entry=wapsso&source=wapssowb&url=https%3A%2F%2Fm.weibo.cn%2F",
+        "https://m.weibo.cn/",
+        "https://passport.weibo.cn/signin/login?entry=mweibo&res=wel&wm=3349&r=https%3A%2F%2Fm.weibo.cn%2F",
+        "https://weibo.com/login.php",
+    ]
 
     var body: some View {
         VStack(spacing: 0) {
@@ -96,40 +105,100 @@ struct LoginView: View {
                 Spacer()
                 Text("微博第三方客户端").font(.footnote).foregroundColor(.secondary)
             }.padding()
-            Text(message).font(.footnote).foregroundColor(.secondary).padding(.horizontal)
-            WebView(url: URL(string: "https://passport.weibo.cn/signin/login?entry=mweibo&res=wel&wm=3349&r=https%3A%2F%2Fm.weibo.cn%2F")!)
-            Button(checking ? "验证中…" : "完成登录") {
-                checking = true
-                api.saveCookies(from: WKWebsiteDataStore.default().httpCookieStore) {
-                    Task {
-                        do {
-                            if try await api.refreshConfig() {
-                                toast("登录成功")
-                            } else {
-                                message = "还没检测到登录状态，请先在上方完成登录（含验证码/验证）再点"
-                            }
-                        } catch {
-                            message = "验证失败：\(error.localizedDescription)"
-                        }
-                        checking = false
-                    }
+            Text(message).font(.footnote).foregroundColor(.secondary)
+                .padding(.horizontal).frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 8) {
+                ForEach(0..<entries.count, id: \.self) { i in
+                    Button("入口\(i + 1)") { entry = i; reloadTick += 1 }
+                        .buttonStyle(.bordered)
+                        .tint(entry == i ? .red : .gray)
                 }
+                Button("刷新") { reloadTick += 1 }.buttonStyle(.bordered)
+            }.padding(.vertical, 8)
+            WebView(url: URL(string: entries[entry])!, reloadTick: reloadTick) { info in
+                message = info
+            } onWeiboHome: {
+                finishLogin(auto: true)
             }
-            .buttonStyle(.borderedProminent).padding()
-            .disabled(checking)
+            Button(checking ? "验证中…" : "完成登录") { finishLogin(auto: false) }
+                .buttonStyle(.borderedProminent).padding()
+                .disabled(checking)
+        }
+    }
+
+    func finishLogin(auto: Bool) {
+        if checking { return }
+        checking = true
+        api.saveCookies(from: WKWebsiteDataStore.default().httpCookieStore) {
+            Task {
+                do {
+                    if try await api.refreshConfig() {
+                        toast("登录成功")
+                    } else if !auto {
+                        message = "还没检测到登录状态：请先在上方页面完成登录（含验证码/验证），看到微博首页后再点"
+                    }
+                } catch {
+                    if !auto { message = "验证失败：\(error.localizedDescription)" }
+                }
+                checking = false
+            }
         }
     }
 }
 
 struct WebView: UIViewRepresentable {
     let url: URL
+    var reloadTick: Int = 0
+    var onInfo: ((String) -> Void)? = nil
+    var onWeiboHome: (() -> Void)? = nil
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
     func makeUIView(context: Context) -> WKWebView {
-        let w = WKWebView()
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()
+        let w = WKWebView(frame: .zero, configuration: config)
+        w.navigationDelegate = context.coordinator
         w.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+        w.allowsBackForwardNavigationGestures = true
+        context.coordinator.lastURL = url
+        context.coordinator.lastTick = reloadTick
         w.load(URLRequest(url: url))
         return w
     }
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.parent = self
+        if context.coordinator.lastURL != url || context.coordinator.lastTick != reloadTick {
+            context.coordinator.lastURL = url
+            context.coordinator.lastTick = reloadTick
+            uiView.load(URLRequest(url: url))
+        }
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var parent: WebView
+        var lastURL: URL? = nil
+        var lastTick: Int = 0
+        init(_ parent: WebView) { self.parent = parent }
+
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            parent.onInfo?("加载中：\(webView.url?.absoluteString ?? "")")
+        }
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            let u = webView.url?.absoluteString ?? ""
+            parent.onInfo?("当前页面：\(u)")
+            if u.contains("m.weibo.cn") && !u.contains("passport") && !u.contains("visitor") {
+                parent.onWeiboHome?()
+            }
+        }
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            parent.onInfo?("加载失败：\(error.localizedDescription)（\(webView.url?.absoluteString ?? "")）")
+        }
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            parent.onInfo?("加载失败：\(error.localizedDescription)（\(webView.url?.absoluteString ?? "")）")
+        }
+    }
 }
 
 struct WebPageView: View {

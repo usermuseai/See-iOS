@@ -319,47 +319,233 @@ struct StatusRow: View {
 }
 
 struct PicGrid: View {
-    let pics: [String]
+    let pics: [WBPic]
+    @State private var selected: Int? = nil
     var body: some View {
-        if pics.count == 1 {
-            AsyncImage(url: URL(string: pics[0])) { img in
-                img.resizable().scaledToFit()
-            } placeholder: { Color.gray.opacity(0.2).frame(height: 180) }
-            .cornerRadius(8)
-            .contextMenu { Button("保存图片") { saveImage(pics[0]) } }
-        } else if !pics.isEmpty {
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 4) {
-                ForEach(Array(pics.prefix(9).enumerated()), id: \.offset) { _, p in
-                    AsyncImage(url: URL(string: p)) { img in
-                        img.resizable().scaledToFill()
-                    } placeholder: { Color.gray.opacity(0.2) }
-                    .frame(height: 100).clipped().cornerRadius(4)
-                    .contextMenu { Button("保存图片") { saveImage(p) } }
+        Group {
+            if pics.count == 1 {
+                picCell(pics[0], index: 0, height: nil)
+            } else if !pics.isEmpty {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 4) {
+                    ForEach(Array(pics.prefix(9).enumerated()), id: \.offset) { i, pic in
+                        picCell(pic, index: i, height: 100)
+                    }
                 }
+            }
+        }
+        .sheet(item: Binding(get: { selected.map { SheetID(id: "\($0)") } },
+                             set: { selected = $0.flatMap { Int($0.id) } })) { item in
+            ImageViewer(pics: pics, start: Int(item.id) ?? 0)
+        }
+    }
+
+    @ViewBuilder
+    func picCell(_ pic: WBPic, index: Int, height: CGFloat?) -> some View {
+        ZStack(alignment: .topLeading) {
+            AsyncImage(url: URL(string: pic.url)) { img in
+                img.resizable().scaledToFill()
+            } placeholder: { Color.gray.opacity(0.2) }
+            .frame(height: height)
+            .frame(maxWidth: .infinity)
+            .clipped().cornerRadius(6)
+            if pic.liveVideo != nil {
+                Text("LIVE").font(.caption2.bold()).foregroundColor(.white)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Color.black.opacity(0.55)).cornerRadius(8)
+                    .padding(6)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { selected = index }
+        .contextMenu {
+            Button("保存图片") { saveImage(pic.url) }
+            if pic.liveVideo != nil {
+                Button("保存 Live 图") { saveLivePhoto(pic) }
             }
         }
     }
 }
 
+struct ImageViewer: View {
+    let pics: [WBPic]
+    @State var index: Int
+    @Environment(\.dismiss) var dismiss
+    init(pics: [WBPic], start: Int) {
+        self.pics = pics
+        _index = State(initialValue: start)
+    }
+    var body: some View {
+        NavigationView {
+            TabView(selection: $index) {
+                ForEach(Array(pics.enumerated()), id: \.offset) { i, pic in
+                    Group {
+                        if let v = pic.liveVideo, let url = URL(string: v) {
+                            LivePhotoView(videoURL: url, imageURL: pic.url)
+                        } else {
+                            AsyncImage(url: URL(string: pic.url)) { img in
+                                img.resizable().scaledToFit()
+                            } placeholder: { ProgressView() }
+                        }
+                    }
+                    .tag(i)
+                }
+            }
+            .tabViewStyle(.page)
+            .background(Color.black)
+            .navigationTitle("\(index + 1)/\(pics.count)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Menu {
+                        Button("保存图片") { saveImage(pics[index].url) }
+                        if pics[index].liveVideo != nil {
+                            Button("保存 Live 图") { saveLivePhoto(pics[index]) }
+                            Button("保存 Live 视频") { saveVideo(pics[index].liveVideo!) }
+                        }
+                    } label: {
+                        Image(systemName: "square.and.arrow.down")
+                    }
+                }
+            }
+        }.navigationViewStyle(.stack)
+    }
+}
+
+struct LivePhotoView: View {
+    let videoURL: URL
+    let imageURL: String
+    @State private var player: AVPlayer? = nil
+    @State private var playing = false
+    var body: some View {
+        ZStack {
+            if let player = player {
+                VideoPlayer(player: player)
+            } else {
+                AsyncImage(url: URL(string: imageURL)) { img in
+                    img.resizable().scaledToFit()
+                } placeholder: { ProgressView() }
+            }
+            VStack {
+                HStack {
+                    Text("LIVE").font(.caption.bold()).foregroundColor(.white)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Color.black.opacity(0.55)).cornerRadius(10)
+                    Spacer()
+                }
+                Spacer()
+                Text(playing ? "点按暂停" : "点按播放 Live 图")
+                    .font(.footnote).foregroundColor(.white)
+                    .padding(.horizontal, 10).padding(.vertical, 4)
+                    .background(Color.black.opacity(0.5)).cornerRadius(12)
+                    .padding(.bottom, 24)
+            }.padding()
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if player == nil {
+                let p = AVPlayer(url: videoURL)
+                player = p
+                p.play()
+                playing = true
+            } else if playing {
+                player?.pause(); playing = false
+            } else {
+                player?.seek(to: .zero); player?.play(); playing = true
+            }
+        }
+        .onDisappear { player?.pause() }
+    }
+}
+
+func requestAddOnly(_ done: @escaping (Bool) -> Void) {
+    PHPhotoLibrary.requestAuthorization(for: .addOnly) { st in
+        DispatchQueue.main.async { done(st == .authorized || st == .limited) }
+    }
+}
+
 func saveImage(_ urlString: String) {
     guard let url = URL(string: urlString) else { return }
+    toast("保存中…")
     URLSession.shared.dataTask(with: url) { data, _, _ in
         guard let data = data, let img = UIImage(data: data) else {
             DispatchQueue.main.async { toast("图片下载失败") }
             return
         }
-        PHPhotoLibrary.requestAuthorization { st in
-            guard st == .authorized || st == .limited else {
-                DispatchQueue.main.async { toast("没有相册权限") }
-                return
-            }
+        requestAddOnly { ok in
+            guard ok else { toast("没有相册添加权限，去设置里打开"); return }
             PHPhotoLibrary.shared().performChanges {
                 PHAssetChangeRequest.creationRequestForAsset(from: img)
-            } completionHandler: { ok, _ in
-                DispatchQueue.main.async { toast(ok ? "已保存到相册" : "保存失败") }
+            } completionHandler: { done, _ in
+                DispatchQueue.main.async { toast(done ? "已保存到相册" : "保存失败") }
             }
         }
     }.resume()
+}
+
+func downloadToTemp(_ urlString: String, ext: String, done: @escaping (URL?) -> Void) {
+    guard let url = URL(string: urlString) else { done(nil); return }
+    URLSession.shared.downloadTask(with: url) { tmp, _, _ in
+        guard let tmp = tmp else { done(nil); return }
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + "." + ext)
+        do {
+            try FileManager.default.moveItem(at: tmp, to: dest)
+            done(dest)
+        } catch { done(nil) }
+    }.resume()
+}
+
+func saveVideo(_ urlString: String) {
+    toast("保存中…")
+    let ext = urlString.lowercased().contains(".mov") ? "mov" : "mp4"
+    downloadToTemp(urlString, ext: ext) { file in
+        guard let file = file else {
+            DispatchQueue.main.async { toast("视频下载失败") }
+            return
+        }
+        requestAddOnly { ok in
+            guard ok else { toast("没有相册添加权限，去设置里打开"); return }
+            PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: file)
+            } completionHandler: { done, _ in
+                DispatchQueue.main.async { toast(done ? "已保存视频到相册" : "保存失败") }
+            }
+        }
+    }
+}
+
+func saveLivePhoto(_ pic: WBPic) {
+    guard let video = pic.liveVideo else { saveImage(pic.url); return }
+    toast("保存 Live 图中…")
+    let ext = video.lowercased().contains(".mov") ? "mov" : "mp4"
+    downloadToTemp(pic.url, ext: "jpg") { imgFile in
+        downloadToTemp(video, ext: ext) { vidFile in
+            guard let imgFile = imgFile, let vidFile = vidFile else {
+                DispatchQueue.main.async { toast("Live 图下载失败") }
+                return
+            }
+            requestAddOnly { ok in
+                guard ok else { toast("没有相册添加权限，去设置里打开"); return }
+                PHPhotoLibrary.shared().performChanges {
+                    let req = PHAssetCreationRequest.forAsset()
+                    req.addResource(with: .photo, fileURL: imgFile, options: nil)
+                    req.addResource(with: .pairedVideo, fileURL: vidFile, options: nil)
+                } completionHandler: { done, _ in
+                    DispatchQueue.main.async {
+                        if done { toast("已保存 Live 图到相册") }
+                        else {
+                            toast("Live 图配对保存失败，改为分别保存图片和视频")
+                            saveImage(pic.url)
+                            saveVideo(video)
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct DetailView: View {

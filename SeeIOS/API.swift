@@ -11,6 +11,12 @@ struct WBUser: Identifiable, Hashable {
     var statusesCount: String = ""
 }
 
+struct WBPic: Identifiable, Hashable {
+    var id: String { url }
+    var url: String
+    var liveVideo: String? = nil
+}
+
 struct WBStatus: Identifiable, Hashable {
     var id: String
     var mid: String
@@ -18,7 +24,7 @@ struct WBStatus: Identifiable, Hashable {
     var createdAt: String
     var source: String
     var user: WBUser
-    var pics: [String] = []
+    var pics: [WBPic] = []
     var videoURL: String? = nil
     var reposts: Int = 0
     var comments: Int = 0
@@ -285,17 +291,55 @@ final class WeiboAPI: ObservableObject {
                statusesCount: "\(d["statuses_count"] ?? "")")
     }
 
+    static func liveVideoURL(in dict: [String: Any]) -> String? {
+        let keys = ["video", "videoSrc", "video_src", "livePhotoVideo", "live_photo_video",
+                    "liveVideo", "live_video", "mov", "mp4"]
+        for k in keys {
+            if let v = dict[k] as? String, v.hasPrefix("http") { return v }
+            if let sub = dict[k] as? [String: Any] {
+                for kk in ["url", "src", "stream_url"] {
+                    if let v = sub[kk] as? String, v.hasPrefix("http") { return v }
+                }
+            }
+        }
+        var found: String? = nil
+        walk(dict) { d in
+            if found == nil {
+                for (k, v) in d {
+                    if let s = v as? String, s.hasPrefix("http"),
+                       (s.contains(".mov") || s.contains(".mp4")),
+                       k.lowercased().contains("video") || k.lowercased().contains("live") {
+                        found = s
+                    }
+                }
+            }
+        }
+        return found
+    }
+
     static func parseStatus(_ d: [String: Any]) -> WBStatus? {
         guard let userDict = d["user"] as? [String: Any],
               d["text"] != nil || d["raw_text"] != nil else { return nil }
-        var pics: [String] = []
+        var pics: [WBPic] = []
         if let arr = d["pics"] as? [[String: Any]] {
             for p in arr {
-                if let large = (p["large"] as? [String: Any])?["url"] as? String { pics.append(large) }
-                else if let u = p["url"] as? String { pics.append(u) }
+                let u = ((p["large"] as? [String: Any])?["url"] as? String) ?? (p["url"] as? String)
+                guard let url = u else { continue }
+                pics.append(WBPic(url: url, liveVideo: liveVideoURL(in: p)))
             }
         }
-        if pics.isEmpty, let b = d["bmiddle_pic"] as? String { pics = [b] }
+        if pics.isEmpty, let infos = d["pic_infos"] as? [String: Any] {
+            let order = (d["pic_ids"] as? [Any])?.map { "\($0)" } ?? Array(infos.keys)
+            for pid in order {
+                guard let info = infos[pid] as? [String: Any] else { continue }
+                let u = ((info["large"] as? [String: Any])?["url"] as? String)
+                    ?? ((info["original"] as? [String: Any])?["url"] as? String)
+                    ?? (info["url"] as? String)
+                guard let url = u else { continue }
+                pics.append(WBPic(url: url, liveVideo: liveVideoURL(in: info)))
+            }
+        }
+        if pics.isEmpty, let b = d["bmiddle_pic"] as? String { pics = [WBPic(url: b)] }
         var video: String? = nil
         if let page = d["page_info"] as? [String: Any],
            let media = page["media_info"] as? [String: Any] {

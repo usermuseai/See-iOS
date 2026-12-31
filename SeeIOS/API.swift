@@ -180,7 +180,13 @@ final class WeiboAPI: ObservableObject {
         let login = (data["login"] as? Bool) ?? ((data["login"] as? Int) == 1)
         if let u = data["uid"] { uid = "\(u)" }
         await MainActor.run {
-            self.loggedIn = login
+            // /api/config sometimes reports login=false for a session that
+            // still loads the timeline; never kick the user back to the
+            // login page while saved cookies exist. Only manual logout
+            // clears the session.
+            if login || self.cookieHeader.isEmpty {
+                self.loggedIn = login
+            }
             UserDefaults.standard.set(self.uid, forKey: "wb_uid")
         }
         if login && myName.isEmpty { try? await fetchMyProfile() }

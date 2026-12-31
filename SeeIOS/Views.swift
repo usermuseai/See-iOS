@@ -929,9 +929,13 @@ struct LivePhotoView: View {
             for candidate in videoURLs {
                 tried += 1
                 let result = await cachedLiveVideoFile(for: candidate.absoluteString)
-                file = result.file
                 status = result.status
-                if file != nil { break }
+                if let downloaded = result.file, await playableVideoFile(downloaded) {
+                    file = downloaded
+                    break
+                } else if let downloaded = result.file {
+                    try? FileManager.default.removeItem(at: downloaded)
+                }
             }
             if file == nil {
                 // Timeline links may all be dead previews; refetch the
@@ -940,9 +944,13 @@ struct LivePhotoView: View {
                 for candidate in fresh where !videoURLs.contains(where: { $0.absoluteString == candidate }) {
                     tried += 1
                     let result = await cachedLiveVideoFile(for: candidate)
-                    file = result.file
                     status = result.status
-                    if file != nil { break }
+                    if let downloaded = result.file, await playableVideoFile(downloaded) {
+                        file = downloaded
+                        break
+                    } else if let downloaded = result.file {
+                        try? FileManager.default.removeItem(at: downloaded)
+                    }
                 }
             }
             let finalStatus = status
@@ -991,6 +999,18 @@ struct LivePhotoView: View {
         playing = false
         hasStarted = false
         finished = false
+    }
+}
+
+
+func playableVideoFile(_ file: URL) async -> Bool {
+    let asset = AVURLAsset(url: file)
+    do {
+        let playable = try await asset.load(.isPlayable)
+        let duration = try await asset.load(.duration)
+        return playable && duration.seconds > 0.1
+    } catch {
+        return false
     }
 }
 
@@ -1094,6 +1114,16 @@ func downloadOnce(_ url: URL, ext: String, profile: Int) async -> (file: URL?, s
             as? NSNumber)?.intValue ?? 0
         let minimum = (ext == "mov" || ext == "mp4") ? 10_000 : 1_000
         guard size > minimum else { return (nil, status) }
+        if ext == "mov" || ext == "mp4" {
+            // Real MOV/MP4 files carry an ftyp box at offset 4. Anything
+            // else (HTML error page, image) downloads fine but AVPlayer
+            // shows the crossed-out play icon.
+            let head = (try? FileHandle(forReadingFrom: tmp).read(upToCount: 12)) ?? nil
+            let isVideo = head.map {
+                $0.count >= 8 && String(bytes: $0[4..<8], encoding: .ascii) == "ftyp"
+            } ?? false
+            guard isVideo else { return (nil, status) }
+        }
 
         let dest = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString + "." + ext)
@@ -1802,7 +1832,7 @@ struct ProfileView: View {
                 Section("关于") {
                     Text("See iOS 版：按安卓 See 2.3.0.1 的功能重写。登录走微博官方网页，账号数据只存在本机。")
                         .font(.footnote).foregroundColor(.secondary)
-                    Text("版本 1.0.3（4）")
+                    Text("版本 1.0.4（5）")
                         .font(.footnote).foregroundColor(.secondary)
                 }
             }

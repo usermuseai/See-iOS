@@ -343,7 +343,7 @@ struct StatusRow: View {
             if let rt = status.retweeted {
                 retweetedView(rt.value)
             }
-            PicGrid(pics: status.pics)
+            PicGrid(pics: status.pics, statusID: status.mid.isEmpty ? status.id : status.mid)
             countsView
         }
         .padding(.vertical, 4)
@@ -426,7 +426,7 @@ struct StatusRow: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            PicGrid(pics: rt.pics)
+            PicGrid(pics: rt.pics, statusID: rt.mid.isEmpty ? rt.id : rt.mid)
         }
         .padding(8).background(Color.secondary.opacity(0.08)).cornerRadius(8)
     }
@@ -710,6 +710,7 @@ struct UserProfileView: View {
 
 struct PicGrid: View {
     let pics: [WBPic]
+    var statusID: String = ""
     @State private var selected: Int? = nil
     var body: some View {
         Group {
@@ -727,7 +728,7 @@ struct PicGrid: View {
         }
         .sheet(item: Binding(get: { selected.map { SheetID(id: "\($0)") } },
                              set: { selected = $0.flatMap { Int($0.id) } })) { item in
-            ImageViewer(pics: pics, start: Int(item.id) ?? 0)
+            ImageViewer(pics: pics, start: Int(item.id) ?? 0, statusID: statusID)
         }
     }
 
@@ -763,10 +764,12 @@ struct PicGrid: View {
 
 struct ImageViewer: View {
     let pics: [WBPic]
+    var statusID: String = ""
     @State var index: Int
     @Environment(\.dismiss) var dismiss
-    init(pics: [WBPic], start: Int) {
+    init(pics: [WBPic], start: Int, statusID: String = "") {
         self.pics = pics
+        self.statusID = statusID
         _index = State(initialValue: start)
     }
     var body: some View {
@@ -776,7 +779,8 @@ struct ImageViewer: View {
                     Group {
                         if !pic.liveVideos.isEmpty {
                             LivePhotoView(videoURLs: pic.liveVideos.compactMap { URL(string: $0) },
-                                          imageURL: pic.url, isActive: index == i)
+                                          imageURL: pic.url, isActive: index == i,
+                                          statusID: statusID, picIndex: i)
                         } else {
                             AsyncImage(url: URL(string: pic.url)) { img in
                                 img.resizable().scaledToFit()
@@ -817,12 +821,17 @@ struct LivePhotoView: View {
     let videoURLs: [URL]
     let imageURL: String
     let isActive: Bool
+    var statusID: String = ""
+    var picIndex: Int = 0
+    @EnvironmentObject var api: WeiboAPI
     @State private var player: AVPlayer? = nil
     @State private var playing = false
     @State private var hasStarted = false
     @State private var finished = false
     @State private var loading = false
     @State private var loadFailed = false
+    @State private var lastHTTPStatus = 0
+    @State private var triedCount = 0
 
     var body: some View {
         ZStack {
@@ -876,7 +885,7 @@ struct LivePhotoView: View {
     }
 
     private var hintText: String {
-        if loadFailed { return "Live 图加载失败（已试 \(videoURLs.count) 条链接），点按重试" }
+        if loadFailed { return "Live 图加载失败（已试 \(triedCount) 条链接，HTTP \(lastHTTPStatus)），点按重试" }
         if loading { return "Live 图加载中…" }
         if playing { return "点按暂停" }
         if finished { return "点按重播" }
@@ -915,12 +924,33 @@ struct LivePhotoView: View {
             // local file. Streaming the bare MOV URL returns 403 and shows
             // AVPlayer's crossed-out play icon on a black screen.
             var file: URL? = nil
+            var status = 0
+            var tried = 0
             for candidate in videoURLs {
-                file = await cachedLiveVideoFile(for: candidate.absoluteString)
+                tried += 1
+                let result = await cachedLiveVideoFile(for: candidate.absoluteString)
+                file = result.file
+                status = result.status
                 if file != nil { break }
             }
+            if file == nil {
+                // Timeline links may all be dead previews; refetch the
+                // status detail for the original paired MOV and try those.
+                let fresh = await api.liveCandidates(statusID: statusID, picIndex: picIndex)
+                for candidate in fresh where !videoURLs.contains(where: { $0.absoluteString == candidate }) {
+                    tried += 1
+                    let result = await cachedLiveVideoFile(for: candidate)
+                    file = result.file
+                    status = result.status
+                    if file != nil { break }
+                }
+            }
+            let finalStatus = status
+            let finalTried = tried
             await MainActor.run {
                 loading = false
+                lastHTTPStatus = finalStatus
+                triedCount = finalTried
                 guard let file = file else {
                     loadFailed = true
                     return
@@ -964,7 +994,7 @@ struct LivePhotoView: View {
     }
 }
 
-func cachedLiveVideoFile(for urlString: String) async -> URL? {
+func cachedLiveVideoFile(for urlString: String) async -> (file: URL?, status: Int) {
     let decoded = urlString.removingPercentEncoding ?? urlString
     let rawName = URL(string: decoded)?.lastPathComponent ?? ""
     let safeName = rawName.isEmpty ? UUID().uuidString + ".mov" : rawName
@@ -975,18 +1005,19 @@ func cachedLiveVideoFile(for urlString: String) async -> URL? {
     let dest = dir.appendingPathComponent(safeName)
     if let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size]) as? NSNumber,
        size.intValue > 10_000 {
-        return dest
+        return (dest, 200)
     }
     let ext = safeName.lowercased().hasSuffix(".mp4") ? "mp4" : "mov"
-    guard let downloaded = await downloadToTempAsync(urlString, ext: ext) else {
-        return nil
+    let result = await downloadToTempDetailed(urlString, ext: ext)
+    guard let downloaded = result.file else {
+        return (nil, result.status)
     }
     try? FileManager.default.removeItem(at: dest)
     do {
         try FileManager.default.moveItem(at: downloaded, to: dest)
-        return dest
+        return (dest, result.status)
     } catch {
-        return downloaded
+        return (downloaded, result.status)
     }
 }
 
@@ -996,23 +1027,41 @@ func requestAddOnly(_ done: @escaping (Bool) -> Void) {
     }
 }
 
-func mediaRequest(_ url: URL) -> URLRequest {
+func mediaRequest(_ url: URL, profile: Int) -> URLRequest {
     var req = URLRequest(url: url)
-    req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
-                 forHTTPHeaderField: "User-Agent")
-    req.setValue("https://m.weibo.cn/", forHTTPHeaderField: "Referer")
+    req.timeoutInterval = 30
+    switch profile {
+    case 1:
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+                     forHTTPHeaderField: "User-Agent")
+        req.setValue("https://m.weibo.cn/", forHTTPHeaderField: "Referer")
+    case 2:
+        req.setValue("curl/8.0", forHTTPHeaderField: "User-Agent")
+    default:
+        break // URLSession default (non-browser) identity
+    }
     return req
 }
 
 func saveImage(_ urlString: String) {
     guard let url = URL(string: urlString) else { return }
     toast("保存中…")
-    URLSession.shared.dataTask(with: mediaRequest(url)) { data, response, _ in
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200...299).contains(status),
-              let data = data, data.count > 1_000,
-              let img = UIImage(data: data) else {
-            DispatchQueue.main.async { toast("图片下载失败（HTTP \(status)）") }
+    Task {
+        var image: UIImage? = nil
+        var status = 0
+        for profile in [0, 2, 1] {
+            if let (data, response) = try? await URLSession.shared.data(
+                for: mediaRequest(url, profile: profile)) {
+                status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if (200...299).contains(status), data.count > 1_000,
+                   let img = UIImage(data: data) {
+                    image = img
+                    break
+                }
+            }
+        }
+        guard let img = image else {
+            await MainActor.run { toast("图片下载失败（HTTP \(status)）") }
             return
         }
         requestAddOnly { ok in
@@ -1023,12 +1072,13 @@ func saveImage(_ urlString: String) {
                 DispatchQueue.main.async { toast(done ? "已保存到相册" : "保存失败") }
             }
         }
-    }.resume()
+    }
 }
 
-func downloadToTemp(_ urlString: String, ext: String, done: @escaping (URL?) -> Void) {
-    guard let url = URL(string: urlString) else { done(nil); return }
-    URLSession.shared.downloadTask(with: mediaRequest(url)) { tmp, response, _ in
+func downloadOnce(_ url: URL, ext: String, profile: Int) async -> (file: URL?, status: Int) {
+    do {
+        let (tmp, response) = try await URLSession.shared.download(
+            for: mediaRequest(url, profile: profile))
         // Validate before treating the body as media: Weibo's CDN returns a
         // small 403 HTML page for unsigned Live Photo MOVs, and saving that
         // as .mov is what made paired Live Photo saving fall back to a
@@ -1036,24 +1086,42 @@ func downloadToTemp(_ urlString: String, ext: String, done: @escaping (URL?) -> 
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let contentType = ((response as? HTTPURLResponse)?
             .value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-        guard let tmp = tmp,
-              (200...299).contains(status),
+        guard (200...299).contains(status),
               !contentType.contains("text/html") else {
-            done(nil)
-            return
+            return (nil, status)
         }
         let size = ((try? FileManager.default.attributesOfItem(atPath: tmp.path)[.size])
             as? NSNumber)?.intValue ?? 0
         let minimum = (ext == "mov" || ext == "mp4") ? 10_000 : 1_000
-        guard size > minimum else { done(nil); return }
+        guard size > minimum else { return (nil, status) }
 
         let dest = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString + "." + ext)
-        do {
-            try FileManager.default.moveItem(at: tmp, to: dest)
-            done(dest)
-        } catch { done(nil) }
-    }.resume()
+        try FileManager.default.moveItem(at: tmp, to: dest)
+        return (dest, status)
+    } catch {
+        return (nil, 0)
+    }
+}
+
+func downloadToTempDetailed(_ urlString: String, ext: String) async -> (file: URL?, status: Int) {
+    guard let url = URL(string: urlString) else { return (nil, 0) }
+    // Weibo CDNs gate on User-Agent x Referer combinations, and the
+    // combination that works differs by host. Try each identity in turn.
+    var lastStatus = 0
+    for profile in [0, 2, 1] {
+        let result = await downloadOnce(url, ext: ext, profile: profile)
+        if result.file != nil { return result }
+        if result.status != 0 { lastStatus = result.status }
+    }
+    return (nil, lastStatus)
+}
+
+func downloadToTemp(_ urlString: String, ext: String, done: @escaping (URL?) -> Void) {
+    Task {
+        let result = await downloadToTempDetailed(urlString, ext: ext)
+        done(result.file)
+    }
 }
 
 func saveVideo(_ urlString: String) {

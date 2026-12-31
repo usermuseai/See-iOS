@@ -466,6 +466,34 @@ final class WeiboAPI: ObservableObject {
         return Self.extractStatuses(obj)
     }
 
+    // Timeline payloads often only carry a signed MP4 preview (videoSrc)
+    // for a Live Photo. The status-detail payloads carry pic_infos /
+    // live_photo with the original paired MOV, so refetch on demand.
+    func liveCandidates(statusID: String, picIndex: Int) async -> [String] {
+        guard !statusID.isEmpty else { return [] }
+        let paths = [
+            "/statuses/show?id=\(Self.enc(statusID))",
+            "https://weibo.com/ajax/statuses/show?id=\(Self.enc(statusID))&isGetLongText=true",
+        ]
+        for path in paths {
+            guard let obj = try? await request(path) else { continue }
+            var dicts: [[String: Any]] = [obj]
+            if let data = obj["data"] as? [String: Any] {
+                dicts.append(data)
+                if let status = data["status"] as? [String: Any] { dicts.append(status) }
+            }
+            if let status = obj["status"] as? [String: Any] { dicts.append(status) }
+            for dict in dicts {
+                if let parsed = Self.parseStatus(dict),
+                   parsed.pics.indices.contains(picIndex),
+                   !parsed.pics[picIndex].liveVideos.isEmpty {
+                    return parsed.pics[picIndex].liveVideos
+                }
+            }
+        }
+        return []
+    }
+
     func comments(status: WBStatus) async throws -> [WBComment] {
         let obj = try await request("/comments/hotflow?id=\(status.mid)&mid=\(status.mid)&max_id_type=0")
         var out: [WBComment] = []

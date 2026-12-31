@@ -22,8 +22,8 @@ workflows:
           mkdir -p dist Payload
           rm -rf Payload/SeeIOS.app
           cp -R "$APP" Payload/
-          /usr/bin/zip -qry dist/See-1.0.7-unsigned.ipa Payload
-          (cd dist && shasum -a 256 See-1.0.7-unsigned.ipa > See-1.0.7-unsigned.ipa.sha256)
+          /usr/bin/zip -qry dist/See-1.0.8-unsigned.ipa Payload
+          (cd dist && shasum -a 256 See-1.0.8-unsigned.ipa > See-1.0.8-unsigned.ipa.sha256)
           ls -lh dist
     artifacts:
       - dist/*.ipa

@@ -335,6 +335,13 @@ struct StatusRow: View {
     let status: WBStatus
     var isDetail: Bool = false
     var linkAuthor: Bool = true
+    // Multiple NavigationLinks inside one List row are unreliable in
+    // SwiftUI: after returning from the first destination, later rows
+    // stop responding. Drive navigation from state + hidden links.
+    @State private var showAuthor = false
+    @State private var showDetail = false
+    @State private var showRTAuthor = false
+    @State private var showRTDetail = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -347,12 +354,27 @@ struct StatusRow: View {
             countsView
         }
         .padding(.vertical, 4)
+        .background(
+            Group {
+                NavigationLink(destination: UserProfileView(user: status.user),
+                               isActive: $showAuthor) { EmptyView() }
+                NavigationLink(destination: DetailView(status: status),
+                               isActive: $showDetail) { EmptyView() }
+                if let rt = status.retweeted {
+                    NavigationLink(destination: UserProfileView(user: rt.value.user),
+                                   isActive: $showRTAuthor) { EmptyView() }
+                    NavigationLink(destination: DetailView(status: rt.value),
+                                   isActive: $showRTDetail) { EmptyView() }
+                }
+            }
+            .hidden()
+        )
     }
 
     @ViewBuilder
     private var authorHeader: some View {
         if linkAuthor && !status.user.id.isEmpty {
-            NavigationLink(destination: UserProfileView(user: status.user)) {
+            Button { showAuthor = true } label: {
                 authorHeaderContent
             }
             .buttonStyle(.plain)
@@ -386,7 +408,7 @@ struct StatusRow: View {
             if isDetail {
                 statusTextContent
             } else {
-                NavigationLink(destination: DetailView(status: status)) {
+                Button { showDetail = true } label: {
                     statusTextContent
                 }
                 .buttonStyle(.plain)
@@ -406,7 +428,7 @@ struct StatusRow: View {
     private func retweetedView(_ rt: WBStatus) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             if !rt.user.id.isEmpty {
-                NavigationLink(destination: UserProfileView(user: rt.user)) {
+                Button { showRTAuthor = true } label: {
                     Text("@\(rt.user.name)")
                         .font(.subheadline.bold())
                         .foregroundColor(.primary)
@@ -418,7 +440,7 @@ struct StatusRow: View {
                     .font(.subheadline.bold())
                     .lineLimit(1)
             }
-            NavigationLink(destination: DetailView(status: rt)) {
+            Button { showRTDetail = true } label: {
                 Text(rt.text.isEmpty ? "查看原文" : rt.text)
                     .font(.subheadline).foregroundColor(.secondary)
                     .lineLimit(isDetail ? nil : 8)
@@ -436,7 +458,7 @@ struct StatusRow: View {
         if isDetail {
             countsContent
         } else {
-            NavigationLink(destination: DetailView(status: status)) {
+            Button { showDetail = true } label: {
                 countsContent
             }
             .buttonStyle(.plain)
@@ -1867,7 +1889,7 @@ struct ProfileView: View {
                 Section("关于") {
                     Text("See iOS 版：按安卓 See 2.3.0.1 的功能重写。登录走微博官方网页，账号数据只存在本机。")
                         .font(.footnote).foregroundColor(.secondary)
-                    Text("版本 1.0.7（8）")
+                    Text("版本 1.0.8（9）")
                         .font(.footnote).foregroundColor(.secondary)
                 }
             }

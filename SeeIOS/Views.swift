@@ -1,0 +1,597 @@
+import SwiftUI
+import AVKit
+import Photos
+import WebKit
+
+// MARK: - shared state
+
+final class AppSettings: ObservableObject {
+    @Published var accentHex: String {
+        didSet { UserDefaults.standard.set(accentHex, forKey: "accent") }
+    }
+    @Published var shieldWords: [String] {
+        didSet { UserDefaults.standard.set(shieldWords, forKey: "shield") }
+    }
+    @Published var drafts: [String] {
+        didSet { UserDefaults.standard.set(drafts, forKey: "drafts") }
+    }
+    @Published var favorites: [String] {
+        didSet { UserDefaults.standard.set(favorites, forKey: "favs") }
+    }
+    init() {
+        accentHex = UserDefaults.standard.string(forKey: "accent") ?? "E6162D"
+        shieldWords = UserDefaults.standard.stringArray(forKey: "shield") ?? []
+        drafts = UserDefaults.standard.stringArray(forKey: "drafts") ?? []
+        favorites = UserDefaults.standard.stringArray(forKey: "favs") ?? []
+    }
+    var accent: Color { Color(hex: accentHex) }
+    func filtered(_ list: [WBStatus]) -> [WBStatus] {
+        guard !shieldWords.isEmpty else { return list }
+        return list.filter { s in !shieldWords.contains { !$0.isEmpty && (s.text.contains($0) || s.user.name.contains($0)) } }
+    }
+}
+
+extension Color {
+    init(hex: String) {
+        var v: UInt64 = 0
+        Scanner(string: hex).scanHexInt64(&v)
+        self.init(red: Double((v >> 16) & 0xff) / 255,
+                  green: Double((v >> 8) & 0xff) / 255,
+                  blue: Double(v & 0xff) / 255)
+    }
+}
+
+func toast(_ msg: String) {
+    NotificationCenter.default.post(name: .init("toast"), object: msg)
+}
+
+// MARK: - root
+
+struct RootView: View {
+    @EnvironmentObject var api: WeiboAPI
+    @EnvironmentObject var settings: AppSettings
+    @State private var toastMsg: String? = nil
+
+    var body: some View {
+        Group {
+            if api.loggedIn {
+                TabView {
+                    HomeView().tabItem { Label("首页", systemImage: "house") }
+                    DiscoverView().tabItem { Label("发现", systemImage: "magnifyingglass") }
+                    WebPageView(url: "https://m.weibo.cn/message", title: "消息")
+                        .tabItem { Label("消息", systemImage: "envelope") }
+                    ProfileView().tabItem { Label("我的", systemImage: "person") }
+                }
+                .accentColor(settings.accent)
+            } else {
+                LoginView()
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let m = toastMsg {
+                Text(m).font(.footnote).padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(Color.black.opacity(0.75)).foregroundColor(.white)
+                    .cornerRadius(16).padding(.bottom, 70)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .init("toast"))) { n in
+            toastMsg = n.object as? String
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { toastMsg = nil }
+        }
+        .task { if api.loggedIn { _ = try? await api.refreshConfig() } }
+    }
+}
+
+// MARK: - login (official Weibo page)
+
+struct LoginView: View {
+    @EnvironmentObject var api: WeiboAPI
+    @State private var checking = false
+    @State private var message = "在微博官方登录页登录，登录成功后点下方「完成登录」"
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("See").font(.title.bold())
+                Spacer()
+                Text("微博第三方客户端").font(.footnote).foregroundColor(.secondary)
+            }.padding()
+            Text(message).font(.footnote).foregroundColor(.secondary).padding(.horizontal)
+            WebView(url: URL(string: "https://passport.weibo.cn/signin/login?entry=mweibo&res=wel&wm=3349&r=https%3A%2F%2Fm.weibo.cn%2F")!)
+            Button(checking ? "验证中…" : "完成登录") {
+                checking = true
+                api.saveCookies(from: WKWebsiteDataStore.default().httpCookieStore) {
+                    Task {
+                        do {
+                            if try await api.refreshConfig() {
+                                toast("登录成功")
+                            } else {
+                                message = "还没检测到登录状态，请先在上方完成登录（含验证码/验证）再点"
+                            }
+                        } catch {
+                            message = "验证失败：\(error.localizedDescription)"
+                        }
+                        checking = false
+                    }
+                }
+            }
+            .buttonStyle(.borderedProminent).padding()
+            .disabled(checking)
+        }
+    }
+}
+
+struct WebView: UIViewRepresentable {
+    let url: URL
+    func makeUIView(context: Context) -> WKWebView {
+        let w = WKWebView()
+        w.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+        w.load(URLRequest(url: url))
+        return w
+    }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+struct WebPageView: View {
+    let url: String
+    let title: String
+    var body: some View {
+        NavigationView {
+            WebView(url: URL(string: url)!)
+                .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+        }.navigationViewStyle(.stack)
+    }
+}
+
+// MARK: - home timeline
+
+struct HomeView: View {
+    @EnvironmentObject var api: WeiboAPI
+    @EnvironmentObject var settings: AppSettings
+    @State private var statuses: [WBStatus] = []
+    @State private var maxID = ""
+    @State private var error: String? = nil
+    @State private var loading = false
+    @State private var composing = false
+
+    var body: some View {
+        NavigationView {
+            Group {
+                if let e = error, statuses.isEmpty {
+                    VStack(spacing: 12) {
+                        Text(e).multilineTextAlignment(.center).padding()
+                        Button("重新加载") { Task { await load(reset: true) } }
+                        Button("重新登录") { api.logout() }
+                    }
+                } else {
+                    List {
+                        ForEach(settings.filtered(statuses)) { s in
+                            NavigationLink(destination: DetailView(status: s)) {
+                                StatusRow(status: s)
+                            }
+                        }
+                        if !statuses.isEmpty {
+                            Button(loading ? "加载中…" : "加载更多") { Task { await load(reset: false) } }
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .listStyle(.plain)
+                    .refreshable { await load(reset: true) }
+                }
+            }
+            .navigationTitle("See")
+            .toolbar {
+                Button { composing = true } label: { Image(systemName: "square.and.pencil") }
+            }
+            .sheet(isPresented: $composing) { ComposeView() }
+            .task { if statuses.isEmpty { await load(reset: true) } }
+        }.navigationViewStyle(.stack)
+    }
+
+    func load(reset: Bool) async {
+        loading = true
+        do {
+            let r = try await api.homeTimeline(maxID: reset ? "" : maxID)
+            if reset { statuses = r.statuses } else {
+                statuses += r.statuses.filter { n in !statuses.contains { $0.id == n.id } }
+            }
+            maxID = r.maxID
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+        loading = false
+    }
+}
+
+// MARK: - status row / detail
+
+struct StatusRow: View {
+    let status: WBStatus
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                AsyncImage(url: URL(string: status.user.avatar)) { img in
+                    img.resizable().scaledToFill()
+                } placeholder: { Color.gray.opacity(0.3) }
+                .frame(width: 40, height: 40).clipShape(Circle())
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(status.user.name).font(.subheadline.bold()).lineLimit(1)
+                    Text("\(status.createdAt) \(status.source)")
+                        .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                }
+            }
+            if !status.text.isEmpty {
+                Text(status.text).font(.body).fixedSize(horizontal: false, vertical: true)
+            }
+            if let rt = status.retweeted {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("@\(rt.value.user.name)：\(rt.value.text)")
+                        .font(.subheadline).foregroundColor(.secondary)
+                    PicGrid(pics: rt.value.pics)
+                }
+                .padding(8).background(Color.secondary.opacity(0.08)).cornerRadius(8)
+            }
+            PicGrid(pics: status.pics)
+            if status.videoURL != nil {
+                Label("视频", systemImage: "play.rectangle.fill")
+                    .font(.footnote).foregroundColor(.secondary)
+            }
+            HStack(spacing: 28) {
+                Label("\(status.reposts)", systemImage: "arrow.2.squarepath")
+                Label("\(status.comments)", systemImage: "bubble.right")
+                Label("\(status.attitudes)", systemImage: status.liked ? "heart.fill" : "heart")
+                    .foregroundColor(status.liked ? .red : .secondary)
+            }
+            .font(.footnote).foregroundColor(.secondary)
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+struct PicGrid: View {
+    let pics: [String]
+    var body: some View {
+        if pics.count == 1 {
+            AsyncImage(url: URL(string: pics[0])) { img in
+                img.resizable().scaledToFit()
+            } placeholder: { Color.gray.opacity(0.2).frame(height: 180) }
+            .cornerRadius(8)
+            .contextMenu { Button("保存图片") { saveImage(pics[0]) } }
+        } else if !pics.isEmpty {
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 4) {
+                ForEach(Array(pics.prefix(9).enumerated()), id: \.offset) { _, p in
+                    AsyncImage(url: URL(string: p)) { img in
+                        img.resizable().scaledToFill()
+                    } placeholder: { Color.gray.opacity(0.2) }
+                    .frame(height: 100).clipped().cornerRadius(4)
+                    .contextMenu { Button("保存图片") { saveImage(p) } }
+                }
+            }
+        }
+    }
+}
+
+func saveImage(_ urlString: String) {
+    guard let url = URL(string: urlString) else { return }
+    URLSession.shared.dataTask(with: url) { data, _, _ in
+        guard let data = data, let img = UIImage(data: data) else {
+            DispatchQueue.main.async { toast("图片下载失败") }
+            return
+        }
+        PHPhotoLibrary.requestAuthorization { st in
+            guard st == .authorized || st == .limited else {
+                DispatchQueue.main.async { toast("没有相册权限") }
+                return
+            }
+            PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAsset(from: img)
+            } completionHandler: { ok, _ in
+                DispatchQueue.main.async { toast(ok ? "已保存到相册" : "保存失败") }
+            }
+        }
+    }.resume()
+}
+
+struct DetailView: View {
+    let status: WBStatus
+    @EnvironmentObject var api: WeiboAPI
+    @EnvironmentObject var settings: AppSettings
+    @State private var comments: [WBComment] = []
+    @State private var liked: Bool
+    @State private var sheet: String? = nil
+
+    init(status: WBStatus) {
+        self.status = status
+        _liked = State(initialValue: status.liked)
+    }
+
+    var body: some View {
+        List {
+            StatusRow(status: status)
+            if let v = status.videoURL, let url = URL(string: v) {
+                VideoPlayer(player: AVPlayer(url: url)).frame(height: 220)
+            }
+            HStack(spacing: 20) {
+                Button {
+                    Task {
+                        do {
+                            if liked { try await api.unlike(status) } else { try await api.like(status) }
+                            liked.toggle()
+                        } catch { toast(error.localizedDescription) }
+                    }
+                } label: {
+                    Label(liked ? "已赞" : "点赞", systemImage: liked ? "heart.fill" : "heart")
+                        .foregroundColor(liked ? .red : .primary)
+                }
+                Button { sheet = "comment" } label: { Label("评论", systemImage: "bubble.right") }
+                Button { sheet = "repost" } label: { Label("转发", systemImage: "arrow.2.squarepath") }
+                Button {
+                    if settings.favorites.contains(status.id) {
+                        settings.favorites.removeAll { $0 == status.id }; toast("已取消本地收藏")
+                    } else {
+                        settings.favorites.append(status.id); toast("已收藏（本地）")
+                    }
+                } label: {
+                    Label("收藏", systemImage: settings.favorites.contains(status.id) ? "star.fill" : "star")
+                }
+            }
+            .buttonStyle(.borderless).font(.subheadline)
+            Section("评论") {
+                if comments.isEmpty {
+                    Text("暂无评论或评论加载失败，下拉刷新").foregroundColor(.secondary).font(.footnote)
+                }
+                ForEach(comments) { c in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(c.user.name).font(.subheadline.bold())
+                        Text(c.text).font(.body)
+                        Text("\(c.createdAt) · 赞 \(c.likes)").font(.caption).foregroundColor(.secondary)
+                    }
+                }
+            }
+        }
+        .listStyle(.plain)
+        .navigationTitle("微博详情").navigationBarTitleDisplayMode(.inline)
+        .refreshable { await loadComments() }
+        .task { await loadComments() }
+        .sheet(item: Binding(get: { sheet.map { SheetID(id: $0) } },
+                             set: { sheet = $0?.id })) { item in
+            ActionTextView(title: item.id == "comment" ? "写评论" : "转发微博") { text in
+                if item.id == "comment" { try await api.comment(status, text: text) }
+                else { try await api.repost(status, text: text) }
+                await loadComments()
+            }
+        }
+    }
+
+    func loadComments() async {
+        comments = (try? await api.comments(status: status)) ?? []
+    }
+}
+
+struct SheetID: Identifiable { let id: String }
+
+struct ActionTextView: View {
+    let title: String
+    let action: (String) async throws -> Void
+    @Environment(\.dismiss) var dismiss
+    @State private var text = ""
+    @State private var busy = false
+    var body: some View {
+        NavigationView {
+            VStack {
+                TextEditor(text: $text).frame(minHeight: 140)
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.3)))
+                    .padding()
+                Spacer()
+            }
+            .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(busy ? "发送中…" : "发送") {
+                        busy = true
+                        Task {
+                            do { try await action(text); toast("已发送"); dismiss() }
+                            catch { toast(error.localizedDescription); busy = false }
+                        }
+                    }.disabled(busy || text.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+        }.navigationViewStyle(.stack)
+    }
+}
+
+struct ComposeView: View {
+    @EnvironmentObject var api: WeiboAPI
+    @EnvironmentObject var settings: AppSettings
+    @Environment(\.dismiss) var dismiss
+    @State private var text = ""
+    @State private var busy = false
+    var body: some View {
+        NavigationView {
+            VStack(alignment: .leading) {
+                TextEditor(text: $text).frame(minHeight: 160)
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.3)))
+                Text("\(text.count) 字").font(.caption).foregroundColor(.secondary)
+                if !settings.drafts.isEmpty {
+                    Text("草稿").font(.headline).padding(.top, 8)
+                    ForEach(Array(settings.drafts.enumerated()), id: \.offset) { i, d in
+                        HStack {
+                            Text(d).lineLimit(1).font(.subheadline)
+                            Spacer()
+                            Button("载入") { text = d }
+                            Button("删除") { settings.drafts.remove(at: i) }.foregroundColor(.red)
+                        }
+                    }
+                }
+                Spacer()
+            }
+            .padding()
+            .navigationTitle("发微博").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("存草稿") {
+                        if !text.isEmpty { settings.drafts.insert(text, at: 0) }
+                        dismiss()
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(busy ? "发布中…" : "发布") {
+                        busy = true
+                        Task {
+                            do { try await api.post(text: text); toast("已发布"); dismiss() }
+                            catch { toast(error.localizedDescription); busy = false }
+                        }
+                    }.disabled(busy || text.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+        }.navigationViewStyle(.stack)
+    }
+}
+
+// MARK: - discover
+
+struct DiscoverView: View {
+    @EnvironmentObject var api: WeiboAPI
+    @EnvironmentObject var settings: AppSettings
+    @State private var hot: [HotItem] = []
+    @State private var keyword = ""
+    @State private var results: [WBStatus] = []
+    @State private var error: String? = nil
+    @State private var searching = false
+
+    var body: some View {
+        NavigationView {
+            List {
+                if let e = error {
+                    Text(e).font(.footnote).foregroundColor(.red)
+                }
+                if !results.isEmpty {
+                    Section("搜索结果") {
+                        ForEach(settings.filtered(results)) { s in
+                            NavigationLink(destination: DetailView(status: s)) { StatusRow(status: s) }
+                        }
+                    }
+                }
+                Section("热搜") {
+                    if hot.isEmpty {
+                        Text("热搜加载中或接口未返回，下拉刷新").foregroundColor(.secondary).font(.footnote)
+                    }
+                    ForEach(Array(hot.enumerated()), id: \.offset) { i, h in
+                        Button {
+                            keyword = h.title
+                            Task { await search() }
+                        } label: {
+                            HStack {
+                                Text("\(i + 1)").foregroundColor(i < 3 ? .red : .secondary)
+                                    .frame(width: 28, alignment: .leading)
+                                Text(h.title).foregroundColor(.primary)
+                                Spacer()
+                                Text(h.desc).font(.caption).foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .navigationTitle("发现")
+            .searchable(text: $keyword, prompt: "搜索微博")
+            .onSubmit(of: .search) { Task { await search() } }
+            .refreshable { await loadHot() }
+            .task { if hot.isEmpty { await loadHot() } }
+            .overlay { if searching { ProgressView() } }
+        }.navigationViewStyle(.stack)
+    }
+
+    func loadHot() async {
+        do { hot = try await api.hotSearch(); error = nil }
+        catch { self.error = error.localizedDescription }
+    }
+    func search() async {
+        guard !keyword.isEmpty else { return }
+        searching = true
+        do { results = try await api.search(keyword: keyword); error = nil }
+        catch { self.error = error.localizedDescription }
+        searching = false
+    }
+}
+
+// MARK: - profile & settings
+
+struct ProfileView: View {
+    @EnvironmentObject var api: WeiboAPI
+    @EnvironmentObject var settings: AppSettings
+    @State private var myStatuses: [WBStatus] = []
+    @State private var newShield = ""
+
+    var body: some View {
+        NavigationView {
+            List {
+                HStack(spacing: 12) {
+                    AsyncImage(url: URL(string: api.myAvatar)) { img in
+                        img.resizable().scaledToFill()
+                    } placeholder: { Color.gray.opacity(0.3) }
+                    .frame(width: 56, height: 56).clipShape(Circle())
+                    VStack(alignment: .leading) {
+                        Text(api.myName.isEmpty ? "我的微博" : api.myName).font(.headline)
+                        Text("UID \(api.uid)").font(.caption).foregroundColor(.secondary)
+                    }
+                }
+                Section("我的微博") {
+                    if myStatuses.isEmpty {
+                        Text("下拉刷新加载").foregroundColor(.secondary).font(.footnote)
+                    }
+                    ForEach(myStatuses) { s in
+                        NavigationLink(destination: DetailView(status: s)) { StatusRow(status: s) }
+                    }
+                }
+                Section("主题色") {
+                    HStack {
+                        ForEach(["E6162D", "FF8200", "1D9BF0", "07C160", "7B61FF", "333333"], id: \.self) { hex in
+                            Circle().fill(Color(hex: hex)).frame(width: 30, height: 30)
+                                .overlay(Circle().stroke(Color.primary,
+                                    lineWidth: settings.accentHex == hex ? 2 : 0))
+                                .onTapGesture { settings.accentHex = hex }
+                        }
+                    }
+                }
+                Section("屏蔽词（本地过滤时间线）") {
+                    ForEach(settings.shieldWords, id: \.self) { w in
+                        HStack {
+                            Text(w); Spacer()
+                            Button("删除") { settings.shieldWords.removeAll { $0 == w } }
+                                .foregroundColor(.red)
+                        }
+                    }
+                    HStack {
+                        TextField("添加屏蔽词", text: $newShield)
+                        Button("添加") {
+                            let w = newShield.trimmingCharacters(in: .whitespaces)
+                            if !w.isEmpty { settings.shieldWords.append(w); newShield = "" }
+                        }
+                    }
+                }
+                Section {
+                    Text("本地收藏 \(settings.favorites.count) 条 · 草稿 \(settings.drafts.count) 条")
+                        .font(.footnote).foregroundColor(.secondary)
+                    Button("退出登录", role: .destructive) { api.logout() }
+                }
+                Section("关于") {
+                    Text("See iOS 版：按安卓 See 2.3.0.1 的功能重写。登录走微博官方网页，账号数据只存在本机。")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+            }
+            .navigationTitle("我的")
+            .refreshable { await loadMine() }
+            .task { if myStatuses.isEmpty { await loadMine() } }
+        }.navigationViewStyle(.stack)
+    }
+
+    func loadMine() async {
+        try? await api.refreshConfig()
+        if !api.uid.isEmpty {
+            myStatuses = (try? await api.userStatuses(uid: api.uid)) ?? []
+        }
+    }
+}

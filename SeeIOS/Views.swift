@@ -885,7 +885,7 @@ struct LivePhotoView: View {
     }
 
     private var hintText: String {
-        if loadFailed { return "Live 图加载失败（已试 \(triedCount) 条链接，HTTP \(lastHTTPStatus)），点按重试" }
+        if loadFailed { return "Live 失败 已试\(triedCount)条 HTTP\(lastHTTPStatus) \(lastLiveDiag)" }
         if loading { return "Live 图加载中…" }
         if playing { return "点按暂停" }
         if finished { return "点按重播" }
@@ -1095,6 +1095,8 @@ func saveImage(_ urlString: String) {
     }
 }
 
+var lastLiveDiag = ""
+
 func downloadOnce(_ url: URL, ext: String, profile: Int) async -> (file: URL?, status: Int) {
     do {
         let (tmp, response) = try await URLSession.shared.download(
@@ -1122,7 +1124,11 @@ func downloadOnce(_ url: URL, ext: String, profile: Int) async -> (file: URL?, s
             let isVideo = head.map {
                 $0.count >= 8 && String(bytes: $0[4..<8], encoding: .ascii) == "ftyp"
             } ?? false
-            guard isVideo else { return (nil, status) }
+            guard isVideo else {
+                let hex = head.map { $0.map { String(format: "%02x", $0) }.joined() } ?? ""
+                lastLiveDiag = "\(url.host ?? "?") \(contentType) \(size)B head=\(hex)"
+                return (nil, status)
+            }
         }
 
         let dest = FileManager.default.temporaryDirectory
@@ -1832,7 +1838,7 @@ struct ProfileView: View {
                 Section("关于") {
                     Text("See iOS 版：按安卓 See 2.3.0.1 的功能重写。登录走微博官方网页，账号数据只存在本机。")
                         .font(.footnote).foregroundColor(.secondary)
-                    Text("版本 1.0.4（5）")
+                    Text("版本 1.0.5（6）")
                         .font(.footnote).foregroundColor(.secondary)
                 }
             }

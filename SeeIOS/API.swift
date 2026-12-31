@@ -775,6 +775,22 @@ final class WeiboAPI: ObservableObject {
             pics[index].liveVideos.removeAll { $0 == liveURL }
             pics[index].liveVideos.insert(liveURL, at: 0)
         }
+        // Derived candidate: a Live Photo's paired MOV lives at
+        // livephoto.us.sinaimg.cn/<pid>.mov (through the signing wrapper),
+        // where pid is the still image's file name. Timeline payloads
+        // sometimes give only a preview link that returns a non-video
+        // body, so always add the derived original as a candidate.
+        for i in pics.indices where !pics[i].liveVideos.isEmpty {
+            let fileName = URL(string: pics[i].url)?.lastPathComponent ?? ""
+            let pid = (fileName as NSString).deletingPathExtension
+            if pid.count >= 10 {
+                let derived = normalizedLiveVideoURL(
+                    "https://livephoto.us.sinaimg.cn/\(pid).mov")
+                if !pics[i].liveVideos.contains(derived) {
+                    pics[i].liveVideos.insert(derived, at: 0)
+                }
+            }
+        }
         if pics.isEmpty, let b = d["bmiddle_pic"] as? String { pics = [WBPic(url: b)] }
         var video: String? = nil
         if let page = d["page_info"] as? [String: Any],

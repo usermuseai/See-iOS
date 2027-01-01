@@ -261,9 +261,13 @@ final class WeiboAPI: ObservableObject {
                 let obj = try await requestAny("/index/friends?format=cards")
                 let list = Self.extractStatuses(obj)
                 if !list.isEmpty {
-                    return (list, Self.timelineCursor(obj) ?? "")
+                    // This fallback's cursor belongs to /index/friends;
+                    // feeding it to /feed/friends pagination repeats or
+                    // corrupts the timeline. Return no cursor so the
+                    // home view does not auto-paginate from it.
+                    return (list, "")
                 }
-                if emptyPage == nil { emptyPage = (list, Self.timelineCursor(obj) ?? "") }
+                if emptyPage == nil { emptyPage = (list, "") }
             } catch {
                 lastError = error
             }

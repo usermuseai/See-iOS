@@ -4,6 +4,7 @@ import AVKit
 import Photos
 import WebKit
 import ImageIO
+import CoreMedia
 
 // MARK: - shared state
 
@@ -44,7 +45,11 @@ extension Color {
 }
 
 func toast(_ msg: String) {
-    NotificationCenter.default.post(name: .init("toast"), object: msg)
+    // Callers run on arbitrary executors (download/save tasks); the toast
+    // observer mutates @State, so always deliver on the main queue.
+    DispatchQueue.main.async {
+        NotificationCenter.default.post(name: .init("toast"), object: msg)
+    }
 }
 
 // MARK: - root
@@ -230,6 +235,8 @@ struct HomeView: View {
     @State private var loading = false
     @State private var composing = false
     @State private var lastAutoCursor = ""
+    @State private var pendingReset = false
+    @State private var pendingAutoLoad = false
 
     var body: some View {
         NavigationView {
@@ -245,6 +252,12 @@ struct HomeView: View {
                         ProgressView()
                         Text("首页加载中…").foregroundColor(.secondary)
                     }
+                } else if statuses.isEmpty {
+                    VStack(spacing: 12) {
+                        Text("暂无微博，接口未返回内容").foregroundColor(.secondary)
+                        Button("重新加载") { Task { await load(reset: true) } }
+                    }
+                    .refreshable { await load(reset: true) }
                 } else {
                     let visible = settings.filtered(statuses)
                     List {
@@ -283,29 +296,43 @@ struct HomeView: View {
         }.navigationViewStyle(.stack)
     }
 
+    @MainActor
     func autoLoadMore() {
-        guard !loading, !maxID.isEmpty, lastAutoCursor != maxID else { return }
+        guard !maxID.isEmpty else { return }
+        if loading {
+            // Do not lose the trigger: load() re-checks this flag (and
+            // whether more posts are still needed) when it finishes.
+            pendingAutoLoad = true
+            return
+        }
+        guard lastAutoCursor != maxID else { return }
         lastAutoCursor = maxID
         Task { await load(reset: false) }
     }
 
+    @MainActor
     func load(reset: Bool) async {
-        guard !loading else { return }
+        guard !loading else {
+            // Pull-to-refresh (or an auto-load trigger) during a load is
+            // queued, not dropped.
+            if reset { pendingReset = true } else { pendingAutoLoad = true }
+            return
+        }
         loading = true
-        defer { loading = false }
         if reset { lastAutoCursor = "" }
 
         // Weibo often returns only about ten posts per page, and some pages
         // contain mostly duplicates/ads. Keep paging until this action has
         // actually added a useful number of new posts, instead of making
         // one tap look like it did nothing.
-        let targetNew = reset ? 10 : 10
+        let targetNew = 10
         let maxPages = reset ? 2 : 3
         var cursor = reset ? "" : maxID
         var collected = reset ? [] : statuses
         var added = 0
         var pages = 0
         var lastCursor = cursor
+        var failed = false
 
         do {
             while pages < maxPages {
@@ -320,6 +347,9 @@ struct HomeView: View {
                 added += fresh.count
                 statuses = collected
                 lastCursor = result.maxID
+                // Publish the cursor after every page, so a later page
+                // failing (or a new trigger) never reuses a stale cursor.
+                maxID = result.maxID
 
                 if added >= targetNew { break }
                 if result.maxID.isEmpty || result.maxID == cursor { break }
@@ -332,10 +362,34 @@ struct HomeView: View {
                                 : "没有加载到新微博，接口返回的是重复内容")
             }
         } catch {
+            failed = true
             self.error = error.localizedDescription
+            if pages > 0 {
+                // Partial success: keep the posts and the last good
+                // cursor instead of rewinding to the pre-load state.
+                statuses = collected
+                maxID = lastCursor
+            }
             if !statuses.isEmpty {
                 toast("加载失败：\(error.localizedDescription)")
             }
+        }
+        loading = false
+
+        if pendingReset {
+            pendingReset = false
+            pendingAutoLoad = false
+            await load(reset: true)
+            return
+        }
+        // Re-check after finishing: an onAppear trigger that arrived
+        // during this load, or a first page that is still short, should
+        // continue paging instead of waiting for another scroll.
+        let needsMore = pendingAutoLoad || (reset && statuses.count < targetNew)
+        pendingAutoLoad = false
+        if needsMore && !failed && !maxID.isEmpty && lastAutoCursor != maxID {
+            lastAutoCursor = maxID
+            await load(reset: false)
         }
     }
 }
@@ -514,18 +568,27 @@ struct UserProfileView: View {
         _user = State(initialValue: user)
     }
 
-    private var loadedPics: [WBPic] {
+    private var loadedPicItems: [PicSaveItem] {
         var seen = Set<String>()
-        var pics: [WBPic] = []
+        var items: [PicSaveItem] = []
         for status in statuses {
-            for pic in status.pics + (status.retweeted?.value.pics ?? []) {
-                if seen.insert(pic.url).inserted {
-                    pics.append(pic)
+            let owners: [(pics: [WBPic], statusID: String)] = [
+                (status.pics, status.mid.isEmpty ? status.id : status.mid),
+                (status.retweeted?.value.pics ?? [],
+                 status.retweeted.map { $0.value.mid.isEmpty ? $0.value.id : $0.value.mid } ?? ""),
+            ]
+            for owner in owners {
+                for (index, pic) in owner.pics.enumerated()
+                where seen.insert(pic.url).inserted {
+                    items.append(PicSaveItem(pic: pic, statusID: owner.statusID,
+                                             picIndex: index))
                 }
             }
         }
-        return pics
+        return items
     }
+
+    private var loadedPics: [WBPic] { loadedPicItems.map { $0.pic } }
 
     var body: some View {
         let visible = settings.filtered(statuses)
@@ -617,7 +680,7 @@ struct UserProfileView: View {
             }
             if !loadedPics.isEmpty {
                 Button {
-                    saveImages(loadedPics)
+                    saveImages(items: loadedPicItems)
                 } label: {
                     Label("下载已加载动态的全部图片（\(loadedPics.count)张）",
                           systemImage: "square.and.arrow.down")
@@ -786,10 +849,10 @@ struct PicGrid: View {
         .contextMenu {
             Button("保存图片") { saveImage(pic.url) }
             if pic.liveVideo != nil {
-                Button("保存 Live 图") { saveLivePhoto(pic) }
+                Button("保存 Live 图") { saveLivePhoto(pic, statusID: statusID, picIndex: index) }
             }
             if pics.count > 1 {
-                Button("保存本条全部图片（\(pics.count)张）") { saveImages(pics) }
+                Button("保存本条全部图片（\(pics.count)张）") { saveImages(pics, statusID: statusID) }
             }
         }
     }
@@ -835,11 +898,11 @@ struct ImageViewer: View {
                     Menu {
                         Button("保存图片") { saveImage(pics[index].url) }
                         if pics[index].liveVideo != nil {
-                            Button("保存 Live 图") { saveLivePhoto(pics[index]) }
+                            Button("保存 Live 图") { saveLivePhoto(pics[index], statusID: statusID, picIndex: index) }
                             Button("保存 Live 视频") { saveVideo(pics[index].liveVideo!) }
                         }
                         if pics.count > 1 {
-                            Button("保存本条全部图片（\(pics.count)张）") { saveImages(pics) }
+                            Button("保存本条全部图片（\(pics.count)张）") { saveImages(pics, statusID: statusID) }
                         }
                     } label: {
                         Image(systemName: "square.and.arrow.down")
@@ -1150,8 +1213,10 @@ func saveImage(_ urlString: String) {
             guard ok else { toast("没有相册添加权限，去设置里打开"); return }
             PHPhotoLibrary.shared().performChanges {
                 PHAssetChangeRequest.creationRequestForAsset(from: img)
-            } completionHandler: { done, _ in
-                DispatchQueue.main.async { toast(done ? "已保存到相册" : "保存失败") }
+            } completionHandler: { done, error in
+                DispatchQueue.main.async {
+                    toast(done ? "已保存到相册" : "保存失败\(photoErrorSuffix(error))")
+                }
             }
         }
     }
@@ -1234,8 +1299,10 @@ func saveVideo(_ urlString: String) {
             guard ok else { toast("没有相册添加权限，去设置里打开"); return }
             PHPhotoLibrary.shared().performChanges {
                 PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: file)
-            } completionHandler: { done, _ in
-                DispatchQueue.main.async { toast(done ? "已保存视频到相册" : "保存失败") }
+            } completionHandler: { done, error in
+                DispatchQueue.main.async {
+                    toast(done ? "已保存视频到相册" : "保存失败\(photoErrorSuffix(error))")
+                }
             }
         }
     }
@@ -1297,66 +1364,277 @@ func pairedLiveImageFile(imageFile: URL, videoFile: URL) async -> URL {
     return rewritten
 }
 
-func saveLivePhoto(_ pic: WBPic) {
+func photoErrorSuffix(_ error: Error?) -> String {
+    guard let error = error else { return "" }
+    let nsError = error as NSError
+    return "（\(nsError.domain) \(nsError.code)）"
+}
+
+// A downloaded still is only accepted once it actually decodes; a CDN
+// error page saved as .jpg must fall through to the next UA profile.
+func isDecodableImageFile(_ file: URL) -> Bool {
+    guard let source = CGImageSourceCreateWithURL(file as CFURL, nil),
+          CGImageSourceGetCount(source) > 0,
+          CGImageSourceCreateImageAtIndex(source, 0, nil) != nil else {
+        return false
+    }
+    return true
+}
+
+func downloadValidatedImageFile(_ urlString: String, ext: String) async -> URL? {
+    guard let url = URL(string: urlString) else { return nil }
+    for profile in [0, 2, 1] {
+        let result = await downloadOnce(url, ext: ext, profile: profile)
+        guard let file = result.file else { continue }
+        if isDecodableImageFile(file) { return file }
+        try? FileManager.default.removeItem(at: file)
+    }
+    return nil
+}
+
+// MOV (or the livephoto signing wrapper, which serves a MOV) candidates
+// first; MP4 previews last. MP4s are never used for pairing, only as a
+// separate-save fallback.
+func orderedLiveCandidates(_ candidates: [String]) -> [String] {
+    var seen = Set<String>()
+    let unique = candidates.filter { seen.insert($0).inserted }
+    let movLike = unique.filter {
+        let lower = $0.lowercased()
+        return lower.contains(".mov") || lower.contains("livephoto")
+    }
+    let rest = unique.filter { !movLike.contains($0) }
+    return movLike + rest
+}
+
+// 回源详情: timeline candidates merged with the status-detail candidates
+// (original paired MOV), detail candidates first, deduped. Same source
+// playback uses; saving previously never refetched.
+func mergedLiveCandidates(pic: WBPic, statusID: String,
+                          picIndex: Int) async -> [String] {
+    guard !pic.liveVideos.isEmpty else { return [] }
+    var merged = pic.liveVideos
+    if !statusID.isEmpty {
+        let fresh = await WeiboAPI.shared.liveCandidates(statusID: statusID,
+                                                         picIndex: picIndex)
+        if !fresh.isEmpty { merged = fresh + pic.liveVideos }
+    }
+    return orderedLiveCandidates(merged)
+}
+
+func videoIsQuickTime(_ file: URL) -> Bool {
+    guard let handle = try? FileHandle(forReadingFrom: file),
+          let head = try? handle.read(upToCount: 12), head.count >= 12 else {
+        return false
+    }
+    // ftyp major brand at bytes 8..<12; Live Photo MOVs use "qt  ".
+    return String(bytes: head[8..<12], encoding: .ascii) == "qt  "
+}
+
+func videoHasAudioTrack(_ file: URL) async -> Bool {
+    let asset = AVURLAsset(url: file)
+    guard let tracks = try? await asset.load(.tracks) else { return false }
+    return tracks.contains { $0.mediaType == .audio }
+}
+
+// When the MOV has no content.identifier, mint one and write it into
+// both halves: still MakerNote "17" (imageFileWithLiveIdentifier) and
+// the MOV metadata via a passthrough export. Passthrough may not keep
+// custom QuickTime keys on every iOS version, so a failed export falls
+// back to the original file and the caller moves on to the next
+// candidate instead of trusting this one.
+func videoFileWithLiveIdentifier(_ videoFile: URL,
+                                 identifier: String) async -> URL? {
+    func exportOnce(includeStillImageTime: Bool) async -> URL? {
+        let asset = AVURLAsset(url: videoFile)
+        guard let session = AVAssetExportSession(
+            asset: asset, presetName: AVAssetExportPresetPassthrough) else {
+            return nil
+        }
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".mov")
+        session.outputURL = dest
+        session.outputFileType = .mov
+        var metadata = (try? await asset.load(.metadata)) ?? []
+        metadata.removeAll {
+            ($0.identifier?.rawValue ?? "").contains("content.identifier") ||
+            ($0.identifier?.rawValue ?? "").contains("still-image-time")
+        }
+        let identifierItem = AVMutableMetadataItem()
+        identifierItem.identifier = AVMetadataIdentifier(
+            rawValue: "com.apple.quicktime.content.identifier")
+        identifierItem.value = identifier as NSString
+        identifierItem.dataType = kCMMetadataBaseDataType_UTF8 as String
+        metadata.append(identifierItem)
+        if includeStillImageTime {
+            // Still-image-time is normally a timed metadata sample;
+            // AVFoundation only offers global metadata here, so this is
+            // best-effort and retried without it if the export fails.
+            let stillTimeItem = AVMutableMetadataItem()
+            stillTimeItem.identifier = AVMetadataIdentifier(
+                rawValue: "com.apple.quicktime.still-image-time")
+            stillTimeItem.value = NSNumber(value: Int8(0))
+            stillTimeItem.dataType = kCMMetadataBaseDataType_SInt8 as String
+            metadata.append(stillTimeItem)
+        }
+        session.metadata = metadata
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            session.exportAsynchronously { continuation.resume() }
+        }
+        let size = ((try? FileManager.default.attributesOfItem(
+            atPath: dest.path)[.size]) as? NSNumber)?.intValue ?? 0
+        guard session.status == .completed, size > 10_000 else {
+            try? FileManager.default.removeItem(at: dest)
+            return nil
+        }
+        return dest
+    }
+    if let exported = await exportOnce(includeStillImageTime: true) {
+        return exported
+    }
+    return await exportOnce(includeStillImageTime: false)
+}
+
+func preparePairedFiles(imageFile: URL, videoFile: URL,
+                        identifier: String?) async -> (image: URL, video: URL) {
+    if let identifier = identifier, !identifier.isEmpty {
+        let image = imageFileWithLiveIdentifier(imageFile,
+                                                identifier: identifier) ?? imageFile
+        return (image, videoFile)
+    }
+    let minted = UUID().uuidString
+    let image = imageFileWithLiveIdentifier(imageFile,
+                                            identifier: minted) ?? imageFile
+    if let exported = await videoFileWithLiveIdentifier(videoFile,
+                                                        identifier: minted) {
+        return (image, exported)
+    }
+    return (image, videoFile)
+}
+
+struct PairedSaveAttempt {
+    var paired = false
+    var fallbackVideo: URL? = nil
+    var lastError: Error? = nil
+    var tried = 0
+}
+
+// Candidate selection is by pairing success, not download success:
+// every candidate is downloaded and tried until Photos accepts the
+// pair. The best downloaded video (MOV with audio preferred) is kept
+// for the separate-save fallback.
+func attemptPairedSave(imageFile: URL,
+                       candidates: [String]) async -> PairedSaveAttempt {
+    var attempt = PairedSaveAttempt()
+    var fallbackHasAudio = false
+    for candidate in candidates {
+        attempt.tried += 1
+        let ext = mediaFileExtension(for: candidate, defaultExt: "mov")
+        guard let videoFile = await downloadToTempAsync(candidate, ext: ext) else {
+            continue
+        }
+        let quickTime = videoIsQuickTime(videoFile)
+        let hasAudio = await videoHasAudioTrack(videoFile)
+        let keepAsFallback = attempt.fallbackVideo == nil ||
+            (hasAudio && !fallbackHasAudio)
+        if keepAsFallback {
+            attempt.fallbackVideo = videoFile
+            fallbackHasAudio = hasAudio
+        }
+        // MP4 previews cannot pair; keep them only as fallback.
+        guard ext == "mov" || quickTime else { continue }
+        let identifier = await liveContentIdentifier(of: videoFile)
+        let prepared = await preparePairedFiles(imageFile: imageFile,
+                                                videoFile: videoFile,
+                                                identifier: identifier)
+        let result = await performPhotoChangesAsync {
+            let req = PHAssetCreationRequest.forAsset()
+            req.addResource(with: .photo, fileURL: prepared.image, options: nil)
+            req.addResource(with: .pairedVideo, fileURL: prepared.video, options: nil)
+        }
+        if result.success {
+            attempt.paired = true
+            return attempt
+        }
+        attempt.lastError = result.error
+    }
+    return attempt
+}
+
+struct PicSaveItem {
+    var pic: WBPic
+    var statusID: String = ""
+    var picIndex: Int = 0
+}
+
+enum SavePicOutcome {
+    case live
+    case separate
+    case imageOnly
+    case failed
+}
+
+func saveLivePhoto(_ pic: WBPic, statusID: String = "", picIndex: Int = 0) {
     guard !pic.liveVideos.isEmpty else { saveImage(pic.url); return }
     toast("保存 Live 图中…")
     Task {
-        let imageExt = mediaFileExtension(for: pic.url, defaultExt: "jpg")
-        guard let imageFile = await downloadToTempAsync(pic.url, ext: imageExt) else {
-            await MainActor.run { toast("Live 图图片下载失败") }
-            return
-        }
-        var videoFile: URL? = nil
-        for candidate in pic.liveVideos {
-            let ext = mediaFileExtension(for: candidate, defaultExt: "mov")
-            videoFile = await downloadToTempAsync(candidate, ext: ext)
-            if videoFile != nil { break }
-        }
-        guard let videoFile = videoFile else {
-            await MainActor.run {
-                toast("Live 图视频下载失败（已试 \(pic.liveVideos.count) 条链接）")
-            }
-            return
-        }
         guard await requestAddOnlyAsync() else {
-            await MainActor.run { toast("没有相册添加权限，去设置里打开") }
+            toast("没有相册添加权限，去设置里打开")
             return
         }
-        let pairedImage = await pairedLiveImageFile(imageFile: imageFile,
-                                                    videoFile: videoFile)
-        let paired = await performPhotoChangesAsync {
-            let req = PHAssetCreationRequest.forAsset()
-            req.addResource(with: .photo, fileURL: pairedImage, options: nil)
-            req.addResource(with: .pairedVideo, fileURL: videoFile, options: nil)
-        }
-        if paired {
-            await MainActor.run { toast("已保存 Live 图到相册") }
+        let imageExt = mediaFileExtension(for: pic.url, defaultExt: "jpg")
+        guard let imageFile = await downloadValidatedImageFile(pic.url,
+                                                               ext: imageExt) else {
+            toast("Live 图图片下载失败")
             return
         }
-        // Pairing rejected (e.g. only an MP4 preview was available): keep
-        // both originals and say so, instead of silently saving a still.
+        let candidates = await mergedLiveCandidates(pic: pic,
+                                                    statusID: statusID,
+                                                    picIndex: picIndex)
+        let attempt = await attemptPairedSave(imageFile: imageFile,
+                                              candidates: candidates)
+        if attempt.paired {
+            toast("已保存 Live 图到相册")
+            return
+        }
+        // Pairing rejected for every candidate: keep both originals and
+        // say so (with the Photos error), instead of silently saving a
+        // still. No downloadable video at all degrades to image-only.
         let imageSaved = await performPhotoChangesAsync {
             let req = PHAssetCreationRequest.forAsset()
             req.addResource(with: .photo, fileURL: imageFile, options: nil)
         }
-        let videoSaved = await performPhotoChangesAsync {
-            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: videoFile)
+        var videoSaved = false
+        if let fallback = attempt.fallbackVideo {
+            videoSaved = await performPhotoChangesAsync {
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fallback)
+            }.success
         }
-        await MainActor.run {
-            toast(imageSaved && videoSaved
-                  ? "配对失败，已分别保存图片和视频"
-                  : "Live 图保存失败")
+        if imageSaved.success && videoSaved {
+            toast("配对失败\(photoErrorSuffix(attempt.lastError))，已分别保存图片和视频")
+        } else if imageSaved.success && attempt.fallbackVideo == nil {
+            toast("Live 图视频下载失败（已试 \(attempt.tried) 条链接），已保存图片")
+        } else if imageSaved.success {
+            toast("配对失败\(photoErrorSuffix(attempt.lastError))，已保存图片，视频保存失败")
+        } else {
+            toast("Live 图保存失败\(photoErrorSuffix(imageSaved.error ?? attempt.lastError))")
         }
     }
 }
 
-func saveImages(_ pics: [WBPic]) {
-    Task { await saveImagesAsync(pics) }
+func saveImages(_ pics: [WBPic], statusID: String = "") {
+    let items = pics.enumerated().map {
+        PicSaveItem(pic: $0.element, statusID: statusID, picIndex: $0.offset)
+    }
+    saveImages(items: items)
 }
 
-func saveImagesAsync(_ pics: [WBPic]) async {
+func saveImages(items: [PicSaveItem]) {
+    Task { await saveImagesAsync(items) }
+}
+
+func saveImagesAsync(_ items: [PicSaveItem]) async {
     var seen = Set<String>()
-    let unique = pics.filter { seen.insert($0.url).inserted }
+    let unique = items.filter { seen.insert($0.pic.url).inserted }
     guard !unique.isEmpty else {
         toast("没有可保存的图片")
         return
@@ -1367,23 +1645,30 @@ func saveImagesAsync(_ pics: [WBPic]) async {
     }
 
     toast("开始保存 \(unique.count) 张图片…")
-    var success = 0
+    var live = 0
+    var separate = 0
+    var imageOnly = 0
     var failed = 0
-    for (index, pic) in unique.enumerated() {
-        if await savePicAsync(pic) {
-            success += 1
-        } else {
-            failed += 1
+    for (index, item) in unique.enumerated() {
+        switch await savePicAsync(item) {
+        case .live: live += 1
+        case .separate: separate += 1
+        case .imageOnly: imageOnly += 1
+        case .failed: failed += 1
         }
         if (index + 1) % 10 == 0 && index + 1 < unique.count {
-            toast("正在保存：已成功 \(success)/\(unique.count) 张")
+            toast("正在保存：已成功 \(live + separate + imageOnly)/\(unique.count) 张")
         }
     }
-    if failed == 0 {
-        toast("已保存全部 \(success) 张到相册")
-    } else {
-        toast("保存完成：成功 \(success) 张，失败 \(failed) 张")
+    // Report degraded results honestly instead of one success number.
+    var message = "已保存 \(live + separate + imageOnly) 张"
+    if live > 0 { message += "，其中 \(live) 张为 Live 图" }
+    if separate > 0 { message += "，\(separate) 张分别保存图片和视频" }
+    if imageOnly > 0 && (live > 0 || separate > 0) {
+        message += "，\(imageOnly) 张仅图片"
     }
+    if failed > 0 { message += "，失败 \(failed) 张" }
+    toast(message)
 }
 
 func requestAddOnlyAsync() async -> Bool {
@@ -1402,10 +1687,12 @@ func downloadToTempAsync(_ urlString: String, ext: String) async -> URL? {
     }
 }
 
-func performPhotoChangesAsync(_ changes: @escaping () -> Void) async -> Bool {
+func performPhotoChangesAsync(
+    _ changes: @escaping () -> Void
+) async -> (success: Bool, error: Error?) {
     await withCheckedContinuation { continuation in
-        PHPhotoLibrary.shared().performChanges(changes) { done, _ in
-            continuation.resume(returning: done)
+        PHPhotoLibrary.shared().performChanges(changes) { done, error in
+            continuation.resume(returning: (success: done, error: error))
         }
     }
 }
@@ -1416,46 +1703,41 @@ func mediaFileExtension(for urlString: String, defaultExt: String) -> String {
     return allowed.contains(ext) ? ext : defaultExt
 }
 
-func savePicAsync(_ pic: WBPic) async -> Bool {
+func savePicAsync(_ item: PicSaveItem) async -> SavePicOutcome {
+    let pic = item.pic
     let imageExt = mediaFileExtension(for: pic.url, defaultExt: "jpg")
-    guard let imageFile = await downloadToTempAsync(pic.url, ext: imageExt) else {
-        return false
+    guard let imageFile = await downloadValidatedImageFile(pic.url,
+                                                           ext: imageExt) else {
+        return .failed
     }
 
     if !pic.liveVideos.isEmpty {
-        var downloadedVideo: URL? = nil
-        for candidate in pic.liveVideos {
-            let videoExt = mediaFileExtension(for: candidate, defaultExt: "mov")
-            downloadedVideo = await downloadToTempAsync(candidate, ext: videoExt)
-            if downloadedVideo != nil { break }
+        let candidates = await mergedLiveCandidates(pic: pic,
+                                                    statusID: item.statusID,
+                                                    picIndex: item.picIndex)
+        let attempt = await attemptPairedSave(imageFile: imageFile,
+                                              candidates: candidates)
+        if attempt.paired { return .live }
+        let imageSaved = await performPhotoChangesAsync {
+            let request = PHAssetCreationRequest.forAsset()
+            request.addResource(with: .photo, fileURL: imageFile, options: nil)
+        }.success
+        var videoSaved = false
+        if let fallback = attempt.fallbackVideo {
+            videoSaved = await performPhotoChangesAsync {
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fallback)
+            }.success
         }
-        if let videoFile = downloadedVideo {
-            let pairedImage = await pairedLiveImageFile(imageFile: imageFile,
-                                                        videoFile: videoFile)
-            let paired = await performPhotoChangesAsync {
-                let request = PHAssetCreationRequest.forAsset()
-                request.addResource(with: .photo, fileURL: pairedImage, options: nil)
-                request.addResource(with: .pairedVideo, fileURL: videoFile, options: nil)
-            }
-            if paired { return true }
-
-            // If this pair cannot be registered as a Live Photo, keep both
-            // originals instead of silently dropping the moving part.
-            let imageSaved = await performPhotoChangesAsync {
-                let request = PHAssetCreationRequest.forAsset()
-                request.addResource(with: .photo, fileURL: imageFile, options: nil)
-            }
-            let videoSaved = await performPhotoChangesAsync {
-                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: videoFile)
-            }
-            return imageSaved && videoSaved
-        }
+        if imageSaved && videoSaved { return .separate }
+        if imageSaved { return .imageOnly }
+        return .failed
     }
 
-    return await performPhotoChangesAsync {
+    let saved = await performPhotoChangesAsync {
         let request = PHAssetCreationRequest.forAsset()
         request.addResource(with: .photo, fileURL: imageFile, options: nil)
-    }
+    }.success
+    return saved ? .imageOnly : .failed
 }
 
 struct DetailView: View {
@@ -1960,7 +2242,7 @@ struct ProfileView: View {
                 Section("关于") {
                     Text("See iOS 版：按安卓 See 2.3.0.1 的功能重写。登录走微博官方网页，账号数据只存在本机。")
                         .font(.footnote).foregroundColor(.secondary)
-                    Text("版本 1.0.10（11）")
+                    Text("版本 1.0.11（12）")
                         .font(.footnote).foregroundColor(.secondary)
                 }
             }

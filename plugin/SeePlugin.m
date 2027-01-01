@@ -4,7 +4,7 @@
 #import <ImageIO/ImageIO.h>
 #import <objc/runtime.h>
 
-// See plugin v5, injected into the official Weibo app.
+// See plugin v6, injected into the official Weibo app.
 // While viewing an image full-screen, a "下载" button appears below the
 // image. Tapping it saves the image currently on screen; if it is a Live
 // Photo, it saves one paired Live Photo with sound. No paste-link panel,
@@ -455,6 +455,147 @@ static NSString *SPUpgradeImageURL(NSString *url) {
                                                   withString:@"/large/"];
     return url;
 }
+static void SPCollectMedia(id obj, NSInteger depth, NSMutableSet *seen,
+                           NSMutableArray *urls, NSMutableArray *mids) {
+    if (!obj || depth < 0 || urls.count > 60) return;
+    NSValue *key = [NSValue valueWithPointer:(__bridge void *)obj];
+    if ([seen containsObject:key]) return;
+    [seen addObject:key];
+    if ([obj isKindOfClass:NSString.class] || [obj isKindOfClass:NSURL.class]) {
+        NSString *str = [obj isKindOfClass:NSURL.class]
+            ? [(NSURL *)obj absoluteString] : obj;
+        NSString *l = str.lowercaseString;
+        if (([l containsString:@"sinaimg"] || [l containsString:@"livephoto"]) &&
+            [l hasPrefix:@"http"] && ![urls containsObject:str])
+            [urls addObject:str];
+        if ([str rangeOfString:@"^\\d{10,20}$"
+                        options:NSRegularExpressionSearch].location != NSNotFound &&
+            ![mids containsObject:str])
+            [mids addObject:str];
+        return;
+    }
+    if ([obj isKindOfClass:NSNumber.class]) {
+        NSString *str = [(NSNumber *)obj stringValue];
+        if (str.length >= 10 && str.length <= 20 && ![mids containsObject:str])
+            [mids addObject:str];
+        return;
+    }
+    if (depth == 0) return;
+    if ([obj isKindOfClass:NSArray.class]) {
+        NSInteger n = 0;
+        for (id item in (NSArray *)obj) {
+            if (n++ >= 30) break;
+            SPCollectMedia(item, depth - 1, seen, urls, mids);
+        }
+        return;
+    }
+    if ([obj isKindOfClass:NSDictionary.class]) {
+        for (id v in [(NSDictionary *)obj allValues])
+            SPCollectMedia(v, depth - 1, seen, urls, mids);
+        return;
+    }
+    for (NSString *name in @[@"sd_imageURL", @"yy_imageURL", @"imageURL",
+                             @"picURL", @"originalImageURL", @"largeURL",
+                             @"imageUrl", @"picUrl", @"url",
+                             @"livePhotoURL", @"livephotoURL", @"videoURL"]) {
+        SEL sel = NSSelectorFromString(name);
+        if (![obj respondsToSelector:sel]) continue;
+        @try {
+            SPCollectMedia([obj performSelector:sel withObject:nil],
+                           depth - 1, seen, urls, mids);
+        } @catch (NSException *e) {}
+    }
+    for (Class cls = [obj class]; cls && cls != NSObject.class;
+         cls = class_getSuperclass(cls)) {
+        unsigned int count = 0;
+        objc_property_t *props = class_copyPropertyList(cls, &count);
+        for (unsigned int i = 0; i < count; i++) {
+            const char *attrs = property_getAttributes(props[i]);
+            if (!attrs || attrs[1] != '@') continue;
+            NSString *name = @(property_getName(props[i]));
+            if ([@[@"superview", @"subviews", @"window", @"layer",
+                   @"gestureRecognizers", @"constraints", @"nextResponder",
+                   @"rootViewController", @"presentedViewController",
+                   @"presentingViewController", @"parentViewController",
+                   @"childViewControllers", @"view", @"image",
+                   @"highlightedImage", @"backgroundColor", @"tintColor"]
+                 containsObject:name]) continue;
+            id value = nil;
+            @try { value = [obj valueForKey:name]; } @catch (NSException *e) {}
+            if (!value) continue;
+            if ([value isKindOfClass:UIImage.class] ||
+                [value isKindOfClass:UIColor.class] ||
+                [value isKindOfClass:NSData.class] ||
+                [value isKindOfClass:NSDate.class]) continue;
+            SPCollectMedia(value, depth - 1, seen, urls, mids);
+        }
+        free(props);
+    }
+}
+static NSDictionary *SPCurrentMedia(UIImageView *iv) {
+    NSMutableArray *urls = [NSMutableArray array];
+    NSMutableArray *mids = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    NSInteger level = 0;
+    for (UIView *v = iv; v && level++ < 6; v = v.superview)
+        SPCollectMedia(v, 3, seen, urls, mids);
+    return @{@"urls": urls, @"mids": mids};
+}
+// Live URLs from the status API, matched to this pic's pid when possible
+static void SPCollectLiveFromJSON(id obj, NSString *pid,
+                                  NSMutableArray *matched,
+                                  NSMutableArray *all) {
+    if ([obj isKindOfClass:NSString.class]) {
+        NSString *l = [(NSString *)obj lowercaseString];
+        if ([l hasPrefix:@"http"] &&
+            ([l containsString:@"livephoto"] || [l containsString:@".mov"]) &&
+            ![all containsObject:obj])
+            [all addObject:SPNormalizeLive(obj)];
+        return;
+    }
+    if ([obj isKindOfClass:NSArray.class]) {
+        for (id v in (NSArray *)obj) SPCollectLiveFromJSON(v, pid, matched, all);
+        return;
+    }
+    if ([obj isKindOfClass:NSDictionary.class]) {
+        NSDictionary *d = obj;
+        BOOL hit = pid && d[pid] != nil;
+        if (!hit && pid) {
+            for (id v in d.allValues)
+                if ([v isKindOfClass:NSString.class] &&
+                    [(NSString *)v containsString:pid]) { hit = YES; break; }
+        }
+        if (hit) {
+            NSMutableArray *sub = [NSMutableArray array];
+            SPCollectLiveFromJSON(d.allValues, nil, matched, sub);
+            for (NSString *u in sub)
+                if (![matched containsObject:u]) [matched addObject:u];
+        }
+        for (id v in d.allValues) SPCollectLiveFromJSON(v, pid, matched, all);
+    }
+}
+static NSArray *SPLiveURLsFromAPI(NSArray *mids, NSString *pid) {
+    for (NSString *mid in mids) {
+        NSString *url = [@"https://m.weibo.cn/statuses/show?id="
+                         stringByAppendingString:mid];
+        __block NSData *data = nil;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [[NSURLSession.sharedSession dataTaskWithRequest:SPRequestProfile(url, 1)
+            completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+            data = d; dispatch_semaphore_signal(sem);
+        }] resume];
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+        id obj = data ? [NSJSONSerialization JSONObjectWithData:data
+                                                        options:0 error:nil] : nil;
+        if (!obj) continue;
+        NSMutableArray *matched = [NSMutableArray array];
+        NSMutableArray *all = [NSMutableArray array];
+        SPCollectLiveFromJSON(obj, pid, matched, all);
+        if (matched.count) return matched;
+        if (all.count) return all;
+    }
+    return @[];
+}
 static void SPFinishSaving(NSString *msg) {
     dispatch_async(dispatch_get_main_queue(), ^{
         SPSaving = NO;
@@ -492,10 +633,14 @@ static NSDictionary *SPRecentCandidates(NSTimeInterval maxAge) {
 }
 // 2 = saved Live Photo, 1 = saved still only, 0 = failed
 static NSInteger SPSavePidSync(NSString *pid, NSURL *stillFile,
-                               NSArray *liveURLs, NSString **diag) {
+                               NSArray *liveURLs, NSArray *extraLives,
+                               NSArray *mids, NSString **diag) {
     NSMutableArray *lives = [NSMutableArray array];
+    for (NSString *u in extraLives ?: @[])
+        if (![lives containsObject:u]) [lives addObject:SPNormalizeLive(u)];
     for (NSDictionary *e in liveURLs)
-        if ([e[@"pid"] isEqualToString:pid]) [lives addObject:e[@"url"]];
+        if ([e[@"pid"] isEqualToString:pid] && ![lives containsObject:e[@"url"]])
+            [lives addObject:e[@"url"]];
     [lives addObject:SPNormalizeLive([NSString stringWithFormat:
         @"https://livephoto.us.sinaimg.cn/%@.mov", pid])];
     BOOL gotVideo = NO; NSInteger lastStatus = 0;
@@ -506,6 +651,19 @@ static NSInteger SPSavePidSync(NSString *pid, NSURL *stillFile,
         if (!video) continue;
         gotVideo = YES;
         if (SPSavePairSync(stillFile, video, diag)) return 2;
+    }
+    if (!gotVideo && mids.count) {
+        // derived MOV 404s for some pics: ask the status API for the
+        // exact live_photo URL the server issued for this post
+        for (NSString *live in SPLiveURLsFromAPI(mids, pid)) {
+            if ([lives containsObject:live]) continue;
+            NSInteger status = 0;
+            NSURL *video = SPDownloadSync(live, @"mov", &status);
+            if (status) lastStatus = status;
+            if (!video) continue;
+            gotVideo = YES;
+            if (SPSavePairSync(stillFile, video, diag)) return 2;
+        }
     }
     if (!gotVideo && diag)
         *diag = [NSString stringWithFormat:@"Live 视频下载失败 HTTP %ld", (long)lastStatus];
@@ -520,9 +678,17 @@ static void SPWithPhotoAuth(void (^work)(void)) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), work);
     }];
 }
-static void SPSaveCurrentImage(UIImage *displayed, NSString *knownURL) {
+static void SPSaveCurrentImage(UIImage *displayed, NSDictionary *media) {
     SPWithPhotoAuth(^{
         NSDictionary *c = SPRecentCandidates(900);
+        NSString *knownURL = nil;
+        NSMutableArray *collectedLives = [NSMutableArray array];
+        for (NSString *u in media[@"urls"] ?: @[]) {
+            NSString *l = u.lowercaseString;
+            if ([l containsString:@"livephoto"] || [l containsString:@".mov"])
+                [collectedLives addObject:u];
+            else if (!knownURL) knownURL = u;
+        }
         NSString *knownPid = knownURL ? SPPidFromURLString(knownURL) : nil;
         if (knownPid) {
             NSURL *still = SPDownloadSync(SPUpgradeImageURL(knownURL), @"jpg", nil);
@@ -535,7 +701,8 @@ static void SPSaveCurrentImage(UIImage *displayed, NSString *knownURL) {
             }
             if (still) {
                 NSString *diag = nil;
-                NSInteger r = SPSavePidSync(knownPid, still, c[@"liveURLs"], &diag);
+                NSInteger r = SPSavePidSync(knownPid, still, c[@"liveURLs"],
+                    collectedLives, media[@"mids"], &diag);
                 SPFinishSaving(r == 2 ? @"已保存 Live 图（带声音）"
                     : r == 1 ? [NSString stringWithFormat:@"已保存图片（%@）", diag]
                              : @"保存失败");
@@ -558,7 +725,7 @@ static void SPSaveCurrentImage(UIImage *displayed, NSString *knownURL) {
         NSString *msg = nil;
         if (matchedFile && bestDist < 20) {
             NSString *diag = nil;
-            NSInteger r = SPSavePidSync(matchedPid, matchedFile, c[@"liveURLs"], &diag);
+            NSInteger r = SPSavePidSync(matchedPid, matchedFile, c[@"liveURLs"], nil, nil, &diag);
             if (r == 2) msg = @"已保存 Live 图（带声音）";
             else if (r == 1 && diag)
                 msg = [NSString stringWithFormat:@"已保存图片（%@）", diag];
@@ -571,7 +738,7 @@ static void SPSaveCurrentImage(UIImage *displayed, NSString *knownURL) {
                     stringByAppendingPathExtension:@"jpg"]]];
             msg = (jpeg && [jpeg writeToURL:f atomically:YES] && SPSaveImageSync(f))
                 ? [NSString stringWithFormat:
-                    @"已保存当前图片 v5（未匹配原图，候选 %ld 张）",
+                    @"已保存当前图片 v6（未匹配原图，候选 %ld 张）",
                     (long)[c[@"pidOrder"] count]]
                 : @"保存失败";
         }
@@ -593,7 +760,7 @@ static void SPSaveAllImages(void) {
             if (n++ >= 18) break;
             NSURL *f = SPDownloadSync(bestByPid[pid], @"jpg", nil);
             if (!f) { failed++; continue; }
-            NSInteger r = SPSavePidSync(pid, f, c[@"liveURLs"], nil);
+            NSInteger r = SPSavePidSync(pid, f, c[@"liveURLs"], nil, nil, nil);
             if (r == 2) live++; else if (r == 1) image++; else failed++;
         }
         SPFinishSaving([NSString stringWithFormat:
@@ -739,7 +906,7 @@ static void SPUpdateButton(void) {
     SPSaving = YES;
     [SPDownloadButton setTitle:@"保存中…" forState:UIControlStateNormal];
     SPDownloadButton.enabled = NO; SPAllButton.enabled = NO;
-    SPSaveCurrentImage(img, SPCurrentImageURL(SPCurrentImageView));
+    SPSaveCurrentImage(img, SPCurrentMedia(SPCurrentImageView));
 }
 + (void)downloadAllTapped {
     if (SPSaving) return;

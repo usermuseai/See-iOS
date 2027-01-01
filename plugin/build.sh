@@ -6,7 +6,7 @@ clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
   -dynamiclib -fobjc-arc -O2 \
   -framework UIKit -framework Foundation -framework Photos \
   -framework AVFoundation -framework CoreMedia -framework ImageIO -framework CoreGraphics \
-  -install_name @rpath/SeePlugin-v3.dylib \
-  -o dist/SeePlugin-v3.dylib plugin/SeePlugin.m
-codesign -f -s - dist/SeePlugin-v3.dylib || true
-ls -l dist/SeePlugin-v3.dylib
+  -install_name @rpath/SeePlugin-v4.dylib \
+  -o dist/SeePlugin-v4.dylib plugin/SeePlugin.m
+codesign -f -s - dist/SeePlugin-v4.dylib || true
+ls -l dist/SeePlugin-v4.dylib

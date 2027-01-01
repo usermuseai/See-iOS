@@ -37,7 +37,7 @@ workflows:
     environment:
       xcode: 16.4
     scripts:
-      - name: Build SeePlugin-v3.dylib
+      - name: Build SeePlugin-v4.dylib
         script: bash plugin/build.sh
     artifacts:
-      - dist/SeePlugin-v3.dylib
+      - dist/SeePlugin-v4.dylib

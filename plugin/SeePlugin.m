@@ -4,7 +4,7 @@
 #import <ImageIO/ImageIO.h>
 #import <objc/runtime.h>
 
-// See plugin v3, injected into the official Weibo app.
+// See plugin v4, injected into the official Weibo app.
 // While viewing an image full-screen, a "下载" button appears below the
 // image. Tapping it saves the image currently on screen; if it is a Live
 // Photo, it saves one paired Live Photo with sound. No paste-link panel,
@@ -134,21 +134,26 @@ static NSString *SPNormalizeLive(NSString *raw) {
     }
     return v;
 }
-static NSURLRequest *SPRequest(NSString *url) {
+static NSURLRequest *SPRequestProfile(NSString *url, NSInteger profile) {
     NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
-    [r setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
-        forHTTPHeaderField:@"User-Agent"];
-    [r setValue:@"https://m.weibo.cn/" forHTTPHeaderField:@"Referer"];
+    if (profile == 1) {
+        [r setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+            forHTTPHeaderField:@"User-Agent"];
+        [r setValue:@"https://m.weibo.cn/" forHTTPHeaderField:@"Referer"];
+    } else if (profile == 2) {
+        [r setValue:@"curl/8.0" forHTTPHeaderField:@"User-Agent"];
+    }
     r.timeoutInterval = 30;
     return r;
 }
-static NSURL *SPDownloadSync(NSString *url, NSString *ext) {
-    __block NSURL *result = nil;
+static NSURL *SPDownloadOnce(NSString *url, NSString *ext, NSInteger profile,
+                             NSInteger *statusOut) {
+    __block NSURL *result = nil; __block NSInteger status = 0;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    [[NSURLSession.sharedSession downloadTaskWithRequest:SPRequest(url)
+    [[NSURLSession.sharedSession downloadTaskWithRequest:SPRequestProfile(url, profile)
         completionHandler:^(NSURL *tmp, NSURLResponse *resp, NSError *err) {
-        NSInteger code = [(NSHTTPURLResponse *)resp statusCode];
-        if (tmp && !err && code >= 200 && code <= 299) {
+        status = [(NSHTTPURLResponse *)resp statusCode];
+        if (tmp && !err && status >= 200 && status <= 299) {
             unsigned long long size = [[NSFileManager.defaultManager
                 attributesOfItemAtPath:tmp.path error:nil] fileSize];
             BOOL ok = size > 10000;
@@ -171,7 +176,19 @@ static NSURL *SPDownloadSync(NSString *url, NSString *ext) {
         dispatch_semaphore_signal(sem);
     }] resume];
     dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 35 * NSEC_PER_SEC));
+    if (statusOut) *statusOut = status;
     return result;
+}
+static NSURL *SPDownloadSync(NSString *url, NSString *ext, NSInteger *statusOut) {
+    NSInteger lastStatus = 0;
+    for (NSNumber *profile in @[@0, @2, @1]) {
+        NSInteger status = 0;
+        NSURL *f = SPDownloadOnce(url, ext, profile.integerValue, &status);
+        if (f) { if (statusOut) *statusOut = status; return f; }
+        if (status) lastStatus = status;
+    }
+    if (statusOut) *statusOut = lastStatus;
+    return nil;
 }
 static NSString *SPLiveIdentifier(NSURL *videoFile) {
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:videoFile options:nil];
@@ -241,16 +258,7 @@ static NSURL *SPImageWithIdentifier(NSURL *imageFile, NSString *identifier) {
     CFRelease(dst); CGImageRelease(img); CFRelease(src);
     return ok ? dest : nil;
 }
-static BOOL SPSavePairSync(NSURL *imageFile, NSURL *videoFile, NSString **diag) {
-    NSString *identifier = SPLiveIdentifier(videoFile);
-    NSURL *video = videoFile;
-    if (!identifier) {
-        identifier = NSUUID.UUID.UUIDString;
-        video = SPVideoWithMintedIdentifier(videoFile, identifier);
-        if (!video) { if (diag) *diag = @"MOV 无配对标识且写入失败"; return NO; }
-    }
-    NSURL *paired = SPImageWithIdentifier(imageFile, identifier);
-    if (!paired) { if (diag) *diag = @"图片写入配对标识失败"; return NO; }
+static BOOL SPSavePairAttempt(NSURL *paired, NSURL *video, NSError **errorOut) {
     __block BOOL ok = NO; __block NSError *error = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     [PHPhotoLibrary.sharedPhotoLibrary performChanges:^{
@@ -261,10 +269,49 @@ static BOOL SPSavePairSync(NSURL *imageFile, NSURL *videoFile, NSString **diag) 
         ok = success; error = e; dispatch_semaphore_signal(sem);
     }];
     dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
-    if (!ok && diag)
+    if (errorOut) *errorOut = error;
+    return ok;
+}
+static NSURL *SPResizedStill(NSURL *imageFile, NSURL *videoFile) {
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:videoFile options:nil];
+    AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    UIImage *img = [UIImage imageWithContentsOfFile:imageFile.path];
+    if (!track || !img) return nil;
+    CGSize size = CGSizeApplyAffineTransform(track.naturalSize, track.preferredTransform);
+    size = CGSizeMake(fabs(size.width), fabs(size.height));
+    if (size.width < 10 || size.height < 10) return nil;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:size];
+    UIImage *resized = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [img drawInRect:CGRectMake(0, 0, size.width, size.height)];
+    }];
+    NSData *jpeg = UIImageJPEGRepresentation(resized, 0.95);
+    if (!jpeg) return nil;
+    NSURL *dest = [NSURL fileURLWithPath:[NSTemporaryDirectory()
+        stringByAppendingPathComponent:[NSUUID.UUID.UUIDString
+            stringByAppendingPathExtension:@"jpg"]]];
+    return [jpeg writeToURL:dest atomically:YES] ? dest : nil;
+}
+static BOOL SPSavePairSync(NSURL *imageFile, NSURL *videoFile, NSString **diag) {
+    NSString *identifier = SPLiveIdentifier(videoFile);
+    NSURL *video = videoFile;
+    if (!identifier) {
+        identifier = NSUUID.UUID.UUIDString;
+        video = SPVideoWithMintedIdentifier(videoFile, identifier);
+        if (!video) { if (diag) *diag = @"MOV 无配对标识且写入失败"; return NO; }
+    }
+    NSURL *paired = SPImageWithIdentifier(imageFile, identifier);
+    if (!paired) { if (diag) *diag = @"图片写入配对标识失败"; return NO; }
+    NSError *error = nil;
+    if (SPSavePairAttempt(paired, video, &error)) return YES;
+    // Photos can reject when still/video dimensions differ: resize and retry
+    NSURL *resized = SPResizedStill(imageFile, video);
+    NSURL *pairedResized = resized ? SPImageWithIdentifier(resized, identifier) : nil;
+    if (pairedResized && SPSavePairAttempt(pairedResized, video, &error)) return YES;
+    if (diag)
         *diag = [NSString stringWithFormat:@"相册拒绝配对 %@ %ld",
                  error.domain ?: @"", (long)error.code];
-    return ok;
+    return NO;
 }
 static BOOL SPSaveImageSync(NSURL *imageFile) {
     __block BOOL ok = NO;
@@ -360,14 +407,17 @@ static NSInteger SPSavePidSync(NSString *pid, NSURL *stillFile,
         if ([e[@"pid"] isEqualToString:pid]) [lives addObject:e[@"url"]];
     [lives addObject:SPNormalizeLive([NSString stringWithFormat:
         @"https://livephoto.us.sinaimg.cn/%@.mov", pid])];
-    BOOL gotVideo = NO;
+    BOOL gotVideo = NO; NSInteger lastStatus = 0;
     for (NSString *live in lives) {
-        NSURL *video = SPDownloadSync(live, @"mov");
+        NSInteger status = 0;
+        NSURL *video = SPDownloadSync(live, @"mov", &status);
+        if (status) lastStatus = status;
         if (!video) continue;
         gotVideo = YES;
         if (SPSavePairSync(stillFile, video, diag)) return 2;
     }
-    if (!gotVideo && diag) *diag = nil; // genuinely not a Live Photo
+    if (!gotVideo && diag)
+        *diag = [NSString stringWithFormat:@"Live 视频下载失败 HTTP %ld", (long)lastStatus];
     return SPSaveImageSync(stillFile) ? 1 : 0;
 }
 static void SPWithPhotoAuth(void (^work)(void)) {
@@ -388,7 +438,7 @@ static void SPSaveCurrentImage(UIImage *displayed) {
         NSInteger tried = 0;
         for (NSString *pid in c[@"pidOrder"]) {
             if (tried++ >= 8) break;
-            NSURL *f = SPDownloadSync(bestByPid[pid], @"jpg");
+            NSURL *f = SPDownloadSync(bestByPid[pid], @"jpg", nil);
             if (!f) continue;
             UIImage *img = [UIImage imageWithContentsOfFile:f.path];
             double d = SPFingerprintDistance(target, SPFingerprint(img));
@@ -401,7 +451,7 @@ static void SPSaveCurrentImage(UIImage *displayed) {
             NSInteger r = SPSavePidSync(matchedPid, matchedFile, c[@"liveURLs"], &diag);
             if (r == 2) msg = @"已保存 Live 图（带声音）";
             else if (r == 1 && diag)
-                msg = [NSString stringWithFormat:@"Live 保存失败（%@），已存图片", diag];
+                msg = [NSString stringWithFormat:@"已保存图片（%@）", diag];
             else if (r == 1) msg = @"已保存图片（这张不是 Live 图）";
             else msg = @"保存失败";
         } else {
@@ -428,7 +478,7 @@ static void SPSaveAllImages(void) {
         NSInteger live = 0, image = 0, failed = 0, n = 0;
         for (NSString *pid in pids) {
             if (n++ >= 18) break;
-            NSURL *f = SPDownloadSync(bestByPid[pid], @"jpg");
+            NSURL *f = SPDownloadSync(bestByPid[pid], @"jpg", nil);
             if (!f) { failed++; continue; }
             NSInteger r = SPSavePidSync(pid, f, c[@"liveURLs"], nil);
             if (r == 2) live++; else if (r == 1) image++; else failed++;

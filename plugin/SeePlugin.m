@@ -4,7 +4,7 @@
 #import <ImageIO/ImageIO.h>
 #import <objc/runtime.h>
 
-// See plugin v4, injected into the official Weibo app.
+// See plugin v5, injected into the official Weibo app.
 // While viewing an image full-screen, a "下载" button appears below the
 // image. Tapping it saves the image currently on screen; if it is a Live
 // Photo, it saves one paired Live Photo with sound. No paste-link panel,
@@ -364,6 +364,97 @@ static NSInteger SPImageURLScore(NSString *l) {
     return 0;
 }
 
+// The host image loader usually remembers which URL it loaded into the
+// image view (sd_imageURL / yy_imageURL / imageURL) or its cell/model
+// holds the pic URL. Reading that beats guessing from captured traffic.
+static NSString *SPURLStringValue(id v) {
+    if ([v isKindOfClass:NSURL.class]) {
+        NSString *s = [(NSURL *)v absoluteString];
+        return [s.lowercaseString containsString:@"sinaimg"] ? s : nil;
+    }
+    if ([v isKindOfClass:NSString.class] &&
+        [[(NSString *)v lowercaseString] containsString:@"sinaimg"])
+        return v;
+    return nil;
+}
+static NSString *SPFindSinaURL(id obj, NSInteger depth, NSMutableSet *seen) {
+    if (!obj || depth < 0) return nil;
+    NSValue *key = [NSValue valueWithPointer:(__bridge void *)obj];
+    if ([seen containsObject:key]) return nil;
+    [seen addObject:key];
+    NSString *direct = SPURLStringValue(obj);
+    if (direct) return direct;
+    for (NSString *name in @[@"sd_imageURL", @"yy_imageURL", @"imageURL",
+                             @"picURL", @"originalImageURL", @"largeURL",
+                             @"imageUrl", @"picUrl", @"url"]) {
+        SEL sel = NSSelectorFromString(name);
+        if (![obj respondsToSelector:sel]) continue;
+        @try {
+            NSString *found = SPURLStringValue(
+                [obj performSelector:sel withObject:nil]);
+            if (found) return found;
+        } @catch (NSException *e) {}
+    }
+    if (depth == 0) return nil;
+    for (Class cls = [obj class]; cls && cls != NSObject.class;
+         cls = class_getSuperclass(cls)) {
+        unsigned int count = 0;
+        objc_property_t *props = class_copyPropertyList(cls, &count);
+        for (unsigned int i = 0; i < count; i++) {
+            const char *attrs = property_getAttributes(props[i]);
+            if (!attrs || attrs[1] != '@') continue; // object properties only
+            NSString *name = @(property_getName(props[i]));
+            if ([@[@"superview", @"subviews", @"window", @"layer",
+                   @"gestureRecognizers", @"constraints", @"nextResponder",
+                   @"rootViewController", @"presentedViewController",
+                   @"presentingViewController", @"parentViewController",
+                   @"childViewControllers", @"view", @"image",
+                   @"highlightedImage", @"backgroundColor", @"tintColor"]
+                 containsObject:name]) continue;
+            id value = nil;
+            @try { value = [obj valueForKey:name]; } @catch (NSException *e) {}
+            if (!value) continue;
+            NSString *found = SPURLStringValue(value);
+            if (found) { free(props); return found; }
+            if ([value isKindOfClass:NSArray.class]) {
+                NSInteger n = 0;
+                for (id item in (NSArray *)value) {
+                    if (n++ >= 20) break;
+                    found = SPFindSinaURL(item, depth - 1, seen);
+                    if (found) { free(props); return found; }
+                }
+            } else if (![value isKindOfClass:NSString.class] &&
+                       ![value isKindOfClass:NSNumber.class] &&
+                       ![value isKindOfClass:UIImage.class] &&
+                       ![value isKindOfClass:UIColor.class] &&
+                       ![value isKindOfClass:NSData.class] &&
+                       ![value isKindOfClass:NSDate.class]) {
+                found = SPFindSinaURL(value, depth - 1, seen);
+                if (found) { free(props); return found; }
+            }
+        }
+        free(props);
+    }
+    return nil;
+}
+static NSString *SPCurrentImageURL(UIImageView *iv) {
+    NSMutableSet *seen = [NSMutableSet set];
+    NSInteger level = 0;
+    for (UIView *v = iv; v && level++ < 6; v = v.superview) {
+        NSString *found = SPFindSinaURL(v, 2, seen);
+        if (found) return found;
+    }
+    return nil;
+}
+static NSString *SPUpgradeImageURL(NSString *url) {
+    for (NSString *seg in @[@"/thumbnail/", @"/small/", @"/square/",
+                            @"/orj360/", @"/orj480/", @"/bmiddle/",
+                            @"/mw690/", @"/mw1024/"])
+        if ([url containsString:seg])
+            return [url stringByReplacingOccurrencesOfString:seg
+                                                  withString:@"/large/"];
+    return url;
+}
 static void SPFinishSaving(NSString *msg) {
     dispatch_async(dispatch_get_main_queue(), ^{
         SPSaving = NO;
@@ -429,9 +520,28 @@ static void SPWithPhotoAuth(void (^work)(void)) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), work);
     }];
 }
-static void SPSaveCurrentImage(UIImage *displayed) {
+static void SPSaveCurrentImage(UIImage *displayed, NSString *knownURL) {
     SPWithPhotoAuth(^{
         NSDictionary *c = SPRecentCandidates(900);
+        NSString *knownPid = knownURL ? SPPidFromURLString(knownURL) : nil;
+        if (knownPid) {
+            NSURL *still = SPDownloadSync(SPUpgradeImageURL(knownURL), @"jpg", nil);
+            if (!still) {
+                NSData *jpeg = UIImageJPEGRepresentation(displayed, 0.95);
+                still = [NSURL fileURLWithPath:[NSTemporaryDirectory()
+                    stringByAppendingPathComponent:[NSUUID.UUID.UUIDString
+                        stringByAppendingPathExtension:@"jpg"]]];
+                if (!jpeg || ![jpeg writeToURL:still atomically:YES]) still = nil;
+            }
+            if (still) {
+                NSString *diag = nil;
+                NSInteger r = SPSavePidSync(knownPid, still, c[@"liveURLs"], &diag);
+                SPFinishSaving(r == 2 ? @"已保存 Live 图（带声音）"
+                    : r == 1 ? [NSString stringWithFormat:@"已保存图片（%@）", diag]
+                             : @"保存失败");
+                return;
+            }
+        }
         NSDictionary *bestByPid = c[@"bestByPid"];
         NSData *target = SPFingerprint(displayed);
         NSString *matchedPid = nil; NSURL *matchedFile = nil; double bestDist = 1e9;
@@ -460,7 +570,10 @@ static void SPSaveCurrentImage(UIImage *displayed) {
                 stringByAppendingPathComponent:[NSUUID.UUID.UUIDString
                     stringByAppendingPathExtension:@"jpg"]]];
             msg = (jpeg && [jpeg writeToURL:f atomically:YES] && SPSaveImageSync(f))
-                ? @"已保存当前图片" : @"保存失败";
+                ? [NSString stringWithFormat:
+                    @"已保存当前图片 v5（未匹配原图，候选 %ld 张）",
+                    (long)[c[@"pidOrder"] count]]
+                : @"保存失败";
         }
         SPFinishSaving(msg);
     });
@@ -626,7 +739,7 @@ static void SPUpdateButton(void) {
     SPSaving = YES;
     [SPDownloadButton setTitle:@"保存中…" forState:UIControlStateNormal];
     SPDownloadButton.enabled = NO; SPAllButton.enabled = NO;
-    SPSaveCurrentImage(img);
+    SPSaveCurrentImage(img, SPCurrentImageURL(SPCurrentImageView));
 }
 + (void)downloadAllTapped {
     if (SPSaving) return;

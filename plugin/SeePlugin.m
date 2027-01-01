@@ -4,7 +4,7 @@
 #import <ImageIO/ImageIO.h>
 #import <objc/runtime.h>
 
-// See plugin v2, injected into the official Weibo app.
+// See plugin v3, injected into the official Weibo app.
 // While viewing an image full-screen, a "下载" button appears below the
 // image. Tapping it saves the image currently on screen; if it is a Live
 // Photo, it saves one paired Live Photo with sound. No paste-link panel,
@@ -12,10 +12,12 @@
 
 @interface SeePlugin : NSObject
 + (void)downloadTapped;
++ (void)downloadAllTapped;
 @end
 
 static NSMutableArray<NSDictionary *> *SPRecentURLs; // {url, time}
 static UIButton *SPDownloadButton;
+static UIButton *SPAllButton;
 static __weak UIImageView *SPCurrentImageView;
 static BOOL SPSaving;
 
@@ -55,6 +57,7 @@ static void SPToast(NSString *msg) {
 
 // ---------- capture image / Live URLs the host app loads ----------
 static void SPRecordURL(NSURL *url) {
+    @try {
     if (!url) return;
     NSString *s = url.absoluteString;
     NSString *l = s.lowercaseString;
@@ -67,6 +70,7 @@ static void SPRecordURL(NSURL *url) {
             @"time": @(NSDate.date.timeIntervalSince1970)}];
         while (SPRecentURLs.count > 80) [SPRecentURLs removeObjectAtIndex:0];
     }
+    } @catch (NSException *e) {}
 }
 static void SPSwizzle(Class cls, SEL orig, SEL swiz) {
     Method o = class_getInstanceMethod(cls, orig);
@@ -113,13 +117,6 @@ static void SPSwizzle(Class cls, SEL orig, SEL swiz) {
     SPRecordURL(u);
     return [self sp_downloadTaskWithURL:u completionHandler:h];
 }
-@end
-@interface UIImageView (SeePlugin)
-@end
-@implementation UIImageView (SeePlugin)
-- (void)sp_sd_setImageWithURL:(NSURL *)u { SPRecordURL(u); [self sp_sd_setImageWithURL:u]; }
-- (void)sp_yy_setImageWithURL:(NSURL *)u { SPRecordURL(u); [self sp_yy_setImageWithURL:u]; }
-- (void)sp_setImageWithURL:(NSURL *)u { SPRecordURL(u); [self sp_setImageWithURL:u]; }
 @end
 
 // ---------- download / Live pairing helpers ----------
@@ -178,6 +175,11 @@ static NSURL *SPDownloadSync(NSString *url, NSString *ext) {
 }
 static NSString *SPLiveIdentifier(NSURL *videoFile) {
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:videoFile options:nil];
+    // metadata is not populated synchronously; must load it first
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [asset loadValuesAsynchronouslyForKeys:@[@"metadata", @"availableMetadataFormats"]
+                         completionHandler:^{ dispatch_semaphore_signal(sem); }];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
     NSMutableArray *items = [NSMutableArray arrayWithArray:asset.metadata ?: @[]];
     for (NSString *format in asset.availableMetadataFormats)
         [items addObjectsFromArray:[asset metadataForFormat:format] ?: @[]];
@@ -185,6 +187,34 @@ static NSString *SPLiveIdentifier(NSURL *videoFile) {
         if ([item.identifier containsString:@"content.identifier"] && item.stringValue.length)
             return item.stringValue;
     return nil;
+}
+// MOV without a content identifier: mint one, export a copy carrying it
+// (plus still-image-time), so Photos registers one paired Live Photo.
+static NSURL *SPVideoWithMintedIdentifier(NSURL *videoFile, NSString *identifier) {
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:videoFile options:nil];
+    AVAssetExportSession *exporter = [[AVAssetExportSession alloc]
+        initWithAsset:asset presetName:AVAssetExportPresetPassthrough];
+    if (!exporter) return nil;
+    AVMutableMetadataItem *idItem = [AVMutableMetadataItem metadataItem];
+    idItem.identifier = @"com.apple.quicktime.content.identifier";
+    idItem.value = identifier;
+    idItem.dataType = (__bridge NSString *)kCMMetadataBaseDataType_UTF8;
+    AVMutableMetadataItem *timeItem = [AVMutableMetadataItem metadataItem];
+    timeItem.identifier = @"com.apple.quicktime.still-image-time";
+    timeItem.value = @0;
+    timeItem.dataType = (__bridge NSString *)kCMMetadataBaseDataType_SInt8;
+    exporter.metadata = @[idItem, timeItem];
+    NSURL *dest = [NSURL fileURLWithPath:[NSTemporaryDirectory()
+        stringByAppendingPathComponent:[NSUUID.UUID.UUIDString
+            stringByAppendingPathExtension:@"mov"]]];
+    exporter.outputURL = dest;
+    exporter.outputFileType = AVFileTypeQuickTimeMovie;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [exporter exportAsynchronouslyWithCompletionHandler:^{
+        dispatch_semaphore_signal(sem);
+    }];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+    return exporter.status == AVAssetExportSessionStatusCompleted ? dest : nil;
 }
 static NSURL *SPImageWithIdentifier(NSURL *imageFile, NSString *identifier) {
     CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)imageFile, NULL);
@@ -211,21 +241,29 @@ static NSURL *SPImageWithIdentifier(NSURL *imageFile, NSString *identifier) {
     CFRelease(dst); CGImageRelease(img); CFRelease(src);
     return ok ? dest : nil;
 }
-static BOOL SPSavePairSync(NSURL *imageFile, NSURL *videoFile) {
+static BOOL SPSavePairSync(NSURL *imageFile, NSURL *videoFile, NSString **diag) {
     NSString *identifier = SPLiveIdentifier(videoFile);
-    if (!identifier) return NO; // never risk a split image+video save
+    NSURL *video = videoFile;
+    if (!identifier) {
+        identifier = NSUUID.UUID.UUIDString;
+        video = SPVideoWithMintedIdentifier(videoFile, identifier);
+        if (!video) { if (diag) *diag = @"MOV 无配对标识且写入失败"; return NO; }
+    }
     NSURL *paired = SPImageWithIdentifier(imageFile, identifier);
-    if (!paired) return NO;
-    __block BOOL ok = NO;
+    if (!paired) { if (diag) *diag = @"图片写入配对标识失败"; return NO; }
+    __block BOOL ok = NO; __block NSError *error = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     [PHPhotoLibrary.sharedPhotoLibrary performChanges:^{
         PHAssetCreationRequest *req = [PHAssetCreationRequest creationRequestForAsset];
         [req addResourceWithType:PHAssetResourceTypePhoto fileURL:paired options:nil];
-        [req addResourceWithType:PHAssetResourceTypePairedVideo fileURL:videoFile options:nil];
+        [req addResourceWithType:PHAssetResourceTypePairedVideo fileURL:video options:nil];
     } completionHandler:^(BOOL success, NSError *e) {
-        ok = success; dispatch_semaphore_signal(sem);
+        ok = success; error = e; dispatch_semaphore_signal(sem);
     }];
     dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+    if (!ok && diag)
+        *diag = [NSString stringWithFormat:@"相册拒绝配对 %@ %ld",
+                 error.domain ?: @"", (long)error.code];
     return ok;
 }
 static BOOL SPSaveImageSync(NSURL *imageFile) {
@@ -279,87 +317,127 @@ static NSInteger SPImageURLScore(NSString *l) {
     return 0;
 }
 
-static void SPSaveCurrentImage(UIImage *displayed) {
+static void SPFinishSaving(NSString *msg) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SPSaving = NO;
+        [SPDownloadButton setTitle:@"⬇ 下载" forState:UIControlStateNormal];
+        [SPAllButton setTitle:@"下载全部" forState:UIControlStateNormal];
+        SPDownloadButton.enabled = YES; SPAllButton.enabled = YES;
+    });
+    if (msg) SPToast(msg);
+}
+// Returns {bestByPid, pidOrder (newest first), liveURLs}
+static NSDictionary *SPRecentCandidates(NSTimeInterval maxAge) {
+    NSArray *recent;
+    @synchronized (SPRecentURLs) { recent = [SPRecentURLs copy]; }
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    NSMutableDictionary *bestByPid = [NSMutableDictionary dictionary];
+    NSMutableArray *pidOrder = [NSMutableArray array];
+    NSMutableArray *liveURLs = [NSMutableArray array];
+    for (NSDictionary *e in recent.reverseObjectEnumerator) {
+        if (now - [e[@"time"] doubleValue] > maxAge) continue;
+        NSString *url = e[@"url"], *l = url.lowercaseString;
+        NSString *pid = SPPidFromURLString(url);
+        if (!pid) continue;
+        if ([l containsString:@"livephoto"] || [l hasSuffix:@".mov"] ||
+            [l containsString:@".mov?"] || [l containsString:@".mov%"]) {
+            [liveURLs addObject:@{@"pid": pid, @"url": SPNormalizeLive(url)}];
+            continue;
+        }
+        if (![l containsString:@"sinaimg"]) continue;
+        if (!bestByPid[pid]) [pidOrder addObject:pid];
+        if (!bestByPid[pid] ||
+            SPImageURLScore(l) > SPImageURLScore([bestByPid[pid] lowercaseString]))
+            bestByPid[pid] = url;
+    }
+    return @{@"bestByPid": bestByPid, @"pidOrder": pidOrder, @"liveURLs": liveURLs};
+}
+// 2 = saved Live Photo, 1 = saved still only, 0 = failed
+static NSInteger SPSavePidSync(NSString *pid, NSURL *stillFile,
+                               NSArray *liveURLs, NSString **diag) {
+    NSMutableArray *lives = [NSMutableArray array];
+    for (NSDictionary *e in liveURLs)
+        if ([e[@"pid"] isEqualToString:pid]) [lives addObject:e[@"url"]];
+    [lives addObject:SPNormalizeLive([NSString stringWithFormat:
+        @"https://livephoto.us.sinaimg.cn/%@.mov", pid])];
+    BOOL gotVideo = NO;
+    for (NSString *live in lives) {
+        NSURL *video = SPDownloadSync(live, @"mov");
+        if (!video) continue;
+        gotVideo = YES;
+        if (SPSavePairSync(stillFile, video, diag)) return 2;
+    }
+    if (!gotVideo && diag) *diag = nil; // genuinely not a Live Photo
+    return SPSaveImageSync(stillFile) ? 1 : 0;
+}
+static void SPWithPhotoAuth(void (^work)(void)) {
     [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly
         handler:^(PHAuthorizationStatus st) {
         if (st != PHAuthorizationStatusAuthorized && st != PHAuthorizationStatusLimited) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                SPSaving = NO;
-                [SPDownloadButton setTitle:@"⬇ 下载" forState:UIControlStateNormal];
-                SPDownloadButton.enabled = YES;
-            });
-            SPToast(@"没有相册添加权限"); return;
+            SPFinishSaving(@"没有相册添加权限"); return;
         }
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            NSArray *recent;
-            @synchronized (SPRecentURLs) { recent = [SPRecentURLs copy]; }
-            NSTimeInterval now = NSDate.date.timeIntervalSince1970;
-            // candidate stills: newest pid first, best URL per pid
-            NSMutableDictionary *bestByPid = [NSMutableDictionary dictionary];
-            NSMutableArray *pidOrder = [NSMutableArray array];
-            NSMutableArray *liveURLs = [NSMutableArray array];
-            for (NSDictionary *e in recent.reverseObjectEnumerator) {
-                if (now - [e[@"time"] doubleValue] > 900) continue;
-                NSString *url = e[@"url"], *l = url.lowercaseString;
-                NSString *pid = SPPidFromURLString(url);
-                if (!pid) continue;
-                if ([l containsString:@"livephoto"] || [l hasSuffix:@".mov"] ||
-                    [l containsString:@".mov?"] || [l containsString:@".mov%"]) {
-                    [liveURLs addObject:@{@"pid": pid, @"url": SPNormalizeLive(url)}];
-                    continue;
-                }
-                if (![l containsString:@"sinaimg"]) continue;
-                if (!bestByPid[pid]) [pidOrder addObject:pid];
-                if (!bestByPid[pid] ||
-                    SPImageURLScore(l) > SPImageURLScore([bestByPid[pid] lowercaseString]))
-                    bestByPid[pid] = url;
-            }
-            NSData *target = SPFingerprint(displayed);
-            NSString *matchedPid = nil; NSURL *matchedFile = nil; double bestDist = 1e9;
-            NSInteger tried = 0;
-            for (NSString *pid in pidOrder) {
-                if (tried++ >= 8) break;
-                NSURL *f = SPDownloadSync(bestByPid[pid], @"jpg");
-                if (!f) continue;
-                UIImage *img = [UIImage imageWithContentsOfFile:f.path];
-                double d = SPFingerprintDistance(target, SPFingerprint(img));
-                if (d < bestDist) { bestDist = d; matchedPid = pid; matchedFile = f; }
-                if (d < 6) break; // clearly the same image
-            }
-            NSString *msg = nil;
-            if (matchedFile && bestDist < 20) {
-                NSMutableArray *lives = [NSMutableArray array];
-                for (NSDictionary *e in liveURLs)
-                    if ([e[@"pid"] isEqualToString:matchedPid]) [lives addObject:e[@"url"]];
-                [lives addObject:SPNormalizeLive([NSString stringWithFormat:
-                    @"https://livephoto.us.sinaimg.cn/%@.mov", matchedPid])];
-                BOOL savedLive = NO;
-                for (NSString *live in lives) {
-                    NSURL *video = SPDownloadSync(live, @"mov");
-                    if (video && SPSavePairSync(matchedFile, video)) {
-                        savedLive = YES; break;
-                    }
-                }
-                if (savedLive) msg = @"已保存 Live 图（带声音）";
-                else msg = SPSaveImageSync(matchedFile)
-                    ? @"已保存图片（这张不是 Live 图）" : @"保存失败";
-            } else {
-                // no original matched (e.g. served from cache): save what's on screen
-                NSData *jpeg = UIImageJPEGRepresentation(displayed, 0.95);
-                NSURL *f = [NSURL fileURLWithPath:[NSTemporaryDirectory()
-                    stringByAppendingPathComponent:[NSUUID.UUID.UUIDString
-                        stringByAppendingPathExtension:@"jpg"]]];
-                msg = (jpeg && [jpeg writeToURL:f atomically:YES] && SPSaveImageSync(f))
-                    ? @"已保存当前图片" : @"保存失败";
-            }
-            dispatch_async(dispatch_get_main_queue(), ^{
-                SPSaving = NO;
-                [SPDownloadButton setTitle:@"⬇ 下载" forState:UIControlStateNormal];
-                SPDownloadButton.enabled = YES;
-            });
-            SPToast(msg);
-        });
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), work);
     }];
+}
+static void SPSaveCurrentImage(UIImage *displayed) {
+    SPWithPhotoAuth(^{
+        NSDictionary *c = SPRecentCandidates(900);
+        NSDictionary *bestByPid = c[@"bestByPid"];
+        NSData *target = SPFingerprint(displayed);
+        NSString *matchedPid = nil; NSURL *matchedFile = nil; double bestDist = 1e9;
+        NSInteger tried = 0;
+        for (NSString *pid in c[@"pidOrder"]) {
+            if (tried++ >= 8) break;
+            NSURL *f = SPDownloadSync(bestByPid[pid], @"jpg");
+            if (!f) continue;
+            UIImage *img = [UIImage imageWithContentsOfFile:f.path];
+            double d = SPFingerprintDistance(target, SPFingerprint(img));
+            if (d < bestDist) { bestDist = d; matchedPid = pid; matchedFile = f; }
+            if (d < 6) break;
+        }
+        NSString *msg = nil;
+        if (matchedFile && bestDist < 20) {
+            NSString *diag = nil;
+            NSInteger r = SPSavePidSync(matchedPid, matchedFile, c[@"liveURLs"], &diag);
+            if (r == 2) msg = @"已保存 Live 图（带声音）";
+            else if (r == 1 && diag)
+                msg = [NSString stringWithFormat:@"Live 保存失败（%@），已存图片", diag];
+            else if (r == 1) msg = @"已保存图片（这张不是 Live 图）";
+            else msg = @"保存失败";
+        } else {
+            NSData *jpeg = UIImageJPEGRepresentation(displayed, 0.95);
+            NSURL *f = [NSURL fileURLWithPath:[NSTemporaryDirectory()
+                stringByAppendingPathComponent:[NSUUID.UUID.UUIDString
+                    stringByAppendingPathExtension:@"jpg"]]];
+            msg = (jpeg && [jpeg writeToURL:f atomically:YES] && SPSaveImageSync(f))
+                ? @"已保存当前图片" : @"保存失败";
+        }
+        SPFinishSaving(msg);
+    });
+}
+static void SPSaveAllImages(void) {
+    SPWithPhotoAuth(^{
+        NSDictionary *c = SPRecentCandidates(300);
+        NSDictionary *bestByPid = c[@"bestByPid"];
+        // viewer loads this post's large images; take those, oldest first
+        NSMutableArray *pids = [NSMutableArray array];
+        for (NSString *pid in [c[@"pidOrder"] reverseObjectEnumerator])
+            if (SPImageURLScore([bestByPid[pid] lowercaseString]) >= 10)
+                [pids addObject:pid];
+        if (!pids.count) { SPFinishSaving(@"没识别到这组图片，滑动看一遍再点下载全部"); return; }
+        NSInteger live = 0, image = 0, failed = 0, n = 0;
+        for (NSString *pid in pids) {
+            if (n++ >= 18) break;
+            NSURL *f = SPDownloadSync(bestByPid[pid], @"jpg");
+            if (!f) { failed++; continue; }
+            NSInteger r = SPSavePidSync(pid, f, c[@"liveURLs"], nil);
+            if (r == 2) live++; else if (r == 1) image++; else failed++;
+        }
+        SPFinishSaving([NSString stringWithFormat:
+            @"完成：Live 图 %ld 张，图片 %ld 张%@",
+            (long)live, (long)image,
+            failed ? [NSString stringWithFormat:@"，失败 %ld 张", (long)failed] : @""]);
+    });
 }
 
 // ---------- detect full-screen image viewer, show button below image ----------
@@ -394,6 +472,7 @@ static UIImageView *SPFindViewerImage(UIWindow *w) {
         [vcName containsString:@"gallery"] || [vcName containsString:@"picture"];
     BOOL presented = top.presentingViewController != nil;
     BOOL tabBarVisible = SPHasVisibleTabBar(w);
+    if (tabBarVisible && !presented && !viewerVC) return nil;
     NSMutableArray *ivs = [NSMutableArray array];
     SPCollectImageViews(w, ivs);
     UIImageView *best = nil; CGFloat bestArea = 0;
@@ -428,30 +507,42 @@ static UIImageView *SPFindViewerImage(UIWindow *w) {
     }
     return best;
 }
+static UIButton *SPMakeButton(NSString *title, SEL action) {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+    b.layer.cornerRadius = 22;
+    b.layer.borderWidth = 1;
+    b.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.65].CGColor;
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+    [b addTarget:[SeePlugin class] action:action
+        forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
 static void SPUpdateButton(void) {
-    UIWindow *w = SPWindow(); if (!w) return;
-    if (!SPDownloadButton) {
-        SPDownloadButton = [UIButton buttonWithType:UIButtonTypeCustom];
-        SPDownloadButton.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
-        SPDownloadButton.layer.cornerRadius = 22;
-        SPDownloadButton.layer.borderWidth = 1;
-        SPDownloadButton.layer.borderColor =
-            [UIColor colorWithWhite:1 alpha:0.65].CGColor;
-        [SPDownloadButton setTitle:@"⬇ 下载" forState:UIControlStateNormal];
-        [SPDownloadButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        SPDownloadButton.titleLabel.font = [UIFont boldSystemFontOfSize:16];
-        [SPDownloadButton addTarget:[SeePlugin class] action:@selector(downloadTapped)
-                   forControlEvents:UIControlEventTouchUpInside];
+    @try {
+        UIWindow *w = SPWindow(); if (!w) return;
+        if (!SPDownloadButton) {
+            SPDownloadButton = SPMakeButton(@"⬇ 下载", @selector(downloadTapped));
+            SPAllButton = SPMakeButton(@"下载全部", @selector(downloadAllTapped));
+        }
+        UIImageView *iv = SPFindViewerImage(w);
+        SPCurrentImageView = iv;
+        if (!iv) { SPDownloadButton.hidden = YES; SPAllButton.hidden = YES; return; }
+        if (SPDownloadButton.superview != w) [w addSubview:SPDownloadButton];
+        if (SPAllButton.superview != w) [w addSubview:SPAllButton];
+        CGFloat bw = 112, bh = 44, gap = 12;
+        CGFloat x = (w.bounds.size.width - bw * 2 - gap) / 2;
+        CGFloat y = w.bounds.size.height - w.safeAreaInsets.bottom - bh - 28;
+        SPDownloadButton.frame = CGRectMake(x, y, bw, bh);
+        SPAllButton.frame = CGRectMake(x + bw + gap, y, bw, bh);
+        SPDownloadButton.hidden = NO; SPAllButton.hidden = NO;
+        [w bringSubviewToFront:SPDownloadButton];
+        [w bringSubviewToFront:SPAllButton];
+    } @catch (NSException *e) {
+        SPDownloadButton.hidden = YES; SPAllButton.hidden = YES;
     }
-    UIImageView *iv = SPFindViewerImage(w);
-    SPCurrentImageView = iv;
-    if (!iv) { SPDownloadButton.hidden = YES; return; }
-    if (SPDownloadButton.superview != w) [w addSubview:SPDownloadButton];
-    CGFloat bw = 128, bh = 44;
-    SPDownloadButton.frame = CGRectMake((w.bounds.size.width - bw) / 2,
-        w.bounds.size.height - w.safeAreaInsets.bottom - bh - 28, bw, bh);
-    SPDownloadButton.hidden = NO;
-    [w bringSubviewToFront:SPDownloadButton];
 }
 
 @implementation SeePlugin
@@ -473,15 +564,6 @@ static void SPUpdateButton(void) {
               @selector(sp_downloadTaskWithRequest:completionHandler:));
     SPSwizzle(NSURLSession.class, @selector(downloadTaskWithURL:completionHandler:),
               @selector(sp_downloadTaskWithURL:completionHandler:));
-    if (class_getInstanceMethod(UIImageView.class, @selector(sd_setImageWithURL:)))
-        SPSwizzle(UIImageView.class, @selector(sd_setImageWithURL:),
-                  @selector(sp_sd_setImageWithURL:));
-    if (class_getInstanceMethod(UIImageView.class, @selector(yy_setImageWithURL:)))
-        SPSwizzle(UIImageView.class, @selector(yy_setImageWithURL:),
-                  @selector(sp_yy_setImageWithURL:));
-    if (class_getInstanceMethod(UIImageView.class, @selector(setImageWithURL:)))
-        SPSwizzle(UIImageView.class, @selector(setImageWithURL:),
-                  @selector(sp_setImageWithURL:));
     dispatch_async(dispatch_get_main_queue(), ^{
         [NSTimer scheduledTimerWithTimeInterval:0.4 repeats:YES
             block:^(NSTimer *t) { SPUpdateButton(); }];
@@ -493,7 +575,14 @@ static void SPUpdateButton(void) {
     if (!img) { SPToast(@"没识别到当前图片"); return; }
     SPSaving = YES;
     [SPDownloadButton setTitle:@"保存中…" forState:UIControlStateNormal];
-    SPDownloadButton.enabled = NO;
+    SPDownloadButton.enabled = NO; SPAllButton.enabled = NO;
     SPSaveCurrentImage(img);
+}
++ (void)downloadAllTapped {
+    if (SPSaving) return;
+    SPSaving = YES;
+    [SPAllButton setTitle:@"保存中…" forState:UIControlStateNormal];
+    SPDownloadButton.enabled = NO; SPAllButton.enabled = NO;
+    SPSaveAllImages();
 }
 @end
